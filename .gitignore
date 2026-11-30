@@ -1,0 +1,26 @@
+# Python
+venv/
+.venv/
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# Secrets (voir .env.example)
+.env
+
+# Modèle ONNX exporté (521 Mo) : se régénère avec inference/export_model.py
+models/
+
+# Données : trop lourdes pour GitHub (136 Mo), à télécharger (voir README)
+data_source/*.json
+data_source/*.json.gz
+
+# Frontend
+node_modules/
+dist/
+
+# Divers
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

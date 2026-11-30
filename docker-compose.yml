@@ -1,0 +1,192 @@
+services:
+
+  # ── ClickHouse ────────────────────────────────────────────────────────────
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.3
+    container_name: amazon_clickhouse
+    ports:
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./init:/docker-entrypoint-initdb.d
+    environment:
+      CLICKHOUSE_DB: amazon
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ""
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://localhost:8123/ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── FastAPI ───────────────────────────────────────────────────────────────
+  api:
+    build: ./api
+    container_name: amazon_api
+    ports:
+      - "127.0.0.1:8010:8000"   # 8000 est pris par rag-local-api
+    environment:
+      CLICKHOUSE_HOST: clickhouse
+      CLICKHOUSE_PORT: 9000
+      CLICKHOUSE_DB: amazon
+      CLICKHOUSE_USER: default
+      CLICKHOUSE_PASSWORD: ""
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      - ./api/app:/app/app
+
+  # ── PostgreSQL (metadata Airflow) ─────────────────────────────────────────
+  postgres:
+    image: postgres:16
+    container_name: amazon_postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # ── Model Seeder (one-shot : copie le modèle BERT depuis le cache Linux) ───
+  model-seeder:
+    image: alpine
+    container_name: amazon_model_seeder
+    volumes:
+      - ${HOME}/.cache/huggingface/hub:/src:ro
+      - bert_models:/dst
+    command: >
+      sh -c "
+        MODEL=models--nlptown--bert-base-multilingual-uncased-sentiment;
+        if [ ! -d /dst/hub/$$MODEL ]; then
+          echo 'Copie du modele BERT...';
+          mkdir -p /dst/hub;
+          cp -r /src/$$MODEL /dst/hub/;
+          chown -R 50000:0 /dst;
+          echo 'Copie terminee.';
+        else
+          echo 'Modele deja present, rien a faire.';
+        fi
+      "
+    restart: "no"
+
+  # ── Airflow Init (one-shot : migration + création user) ───────────────────
+  airflow-init:
+    build: ./airflow
+    container_name: amazon_airflow_init
+    depends_on:
+      postgres:
+        condition: service_healthy
+      model-seeder:
+        condition: service_completed_successfully
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
+      HF_HOME: /opt/airflow/bert_models
+      AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
+      GOOGLE_AI: ${GOOGLE_AI}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
+      LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
+    volumes:
+      - bert_models:/opt/airflow/bert_models
+    entrypoint:
+      - bash
+      - -c
+      - |
+        until python -c "import psycopg2; psycopg2.connect(host='postgres',user='airflow',password='airflow',dbname='airflow')" 2>/dev/null; do
+          echo "Attente de postgres..."
+          sleep 2
+        done
+        airflow db migrate
+        airflow users create \
+          --username admin --password "$${AIRFLOW_ADMIN_PASSWORD:-admin}" \
+          --role Admin --firstname Admin \
+          --lastname User --email admin@admin.com 2>/dev/null || true
+        echo "Init terminé."
+    restart: "no"
+
+  # ── Airflow Webserver ─────────────────────────────────────────────────────
+  airflow-webserver:
+    build: ./airflow
+    container_name: amazon_airflow_webserver
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
+      AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: "600"
+      HF_HOME: /opt/airflow/bert_models
+      PYTHONWARNINGS: "ignore::SyntaxWarning:azure.synapse.artifacts"
+      GOOGLE_AI: ${GOOGLE_AI}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
+      LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+      - bert_models:/opt/airflow/bert_models
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+    command: webserver
+
+  # ── Airflow Scheduler ─────────────────────────────────────────────────────
+  airflow-scheduler:
+    build: ./airflow
+    container_name: amazon_airflow_scheduler
+    environment:
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
+      AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: "600"
+      HF_HOME: /opt/airflow/bert_models
+      PYTHONWARNINGS: "ignore::SyntaxWarning:azure.synapse.artifacts"
+      GOOGLE_AI: ${GOOGLE_AI}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
+      LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - airflow_logs:/opt/airflow/logs
+      - bert_models:/opt/airflow/bert_models
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      clickhouse:
+        condition: service_healthy
+    command: scheduler
+
+  # ── Frontend React/Vite ───────────────────────────────────────────────────
+  frontend:
+    build: ./frontend
+    container_name: amazon_frontend
+    ports:
+      - "127.0.0.1:5173:5173"
+    depends_on:
+      - api
+    volumes:
+      - ./frontend/src:/app/src
+
+volumes:
+  clickhouse_data:
+  postgres_data:
+  airflow_logs:
+  bert_models:

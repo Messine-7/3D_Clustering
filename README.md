@@ -1,0 +1,140 @@
+# Amazon Reviews Analytics
+
+Analyse de sentiment et clustering d'avis clients Amazon, avec un LLM local qui **synthétise et juge chaque cluster**.
+
+Un clustering de texte présenté en nuage de points 2D est dur à interpréter : on voit des taches de couleur et une liste de mots-clés, et le reste est laissé au lecteur. Ce projet propose trois niveaux de lecture pour chaque groupe d'avis :
+
+1. **Une vue 3D interactive** des clusters (three.js) ;
+2. **Un nuage de mots** par cluster, pondéré par TF-IDF ;
+3. **L'avis d'un LLM** (Gemma 4 via Ollama, en local) qui reçoit les chiffres du cluster et des exemples d'avis, puis rend une *synthèse* (de quoi parle le groupe, quel sentiment domine) et un *avis d'analyste* (groupe cohérent ou fourre-tout, ce que révèlent les chiffres, une action concrète).
+
+En parallèle, chaque avis est noté de 1 à 5 étoiles par un modèle BERT de sentiment, pour comparer **ce que disent les clients** à **la note qu'ils donnent**.
+
+## Fonctionnalités
+
+**Tableau de bord Data Analyst**
+- Évolution mensuelle de la note donnée et de la note prédite
+- Produits les mieux et les moins bien notés, distribution des notes, filtre par produit
+- Profils de clients systématiquement négatifs, avec l'écart entre leur note et le ton de leurs avis
+- Répartition des langues
+
+**Tableau de bord Data Science**
+- Note réelle vs note prédite par BERT : par étoile, dans le temps, accuracy et RMSE
+- Temps de chaque étape du pipeline (fetch → détection de langue → BERT → insert)
+- Clusters en 3D ; un clic sur un cluster ouvre son nuage de mots et l'analyse du LLM
+
+## Architecture
+
+```mermaid
+flowchart LR
+  J["Avis Amazon<br/>JSON Lines"] -- scripts/load_data.py --> R[("ClickHouse<br/>reviews")]
+  subgraph AF["Apache Airflow"]
+    D1["reviews_pipeline<br/>toutes les 2 min"]
+    D2["kmeans_pipeline<br/>toutes les 10 min"]
+  end
+  R --> D1
+  D1 -- "langue, ratio d'utilité,<br/>note prédite (BERT)" --> C[("ClickHouse<br/>reviews_cleaned")]
+  C --> D2
+  D2 -- "TF-IDF + K-Means<br/>k choisi par silhouette" --> K[("ClickHouse<br/>mots-clés + analyses")]
+  D2 <-- "chiffres + exemples<br/>par cluster" --> L["LLM local<br/>Ollama · Gemma 4"]
+  R & C & K --> API["FastAPI"]
+  API --> F["React + Vite<br/>Data Analyst · Data Science"]
+```
+
+| Brique | Rôle |
+|---|---|
+| **ClickHouse** | Base colonnaire : avis bruts, avis enrichis, métriques du pipeline, résultats du clustering |
+| **Apache Airflow** | Orchestration des deux pipelines (LocalExecutor, métadonnées dans PostgreSQL) |
+| **Transformers** (`nlptown/bert-base-multilingual-uncased-sentiment`) | Note de 1 à 5 étoiles prédite pour chaque avis |
+| **scikit-learn** | TF-IDF, K-Means, score de silhouette, projection 3D (TruncatedSVD) |
+| **Ollama + Gemma 4** | Synthèse et avis sur chaque cluster, via l'API compatible OpenAI (Gemini en alternative) |
+| **FastAPI** | API de lecture pour les tableaux de bord |
+| **React, Recharts, three.js** | Tableaux de bord et vue 3D |
+| **Docker Compose** | Toute la stack en une commande |
+
+## Pipelines
+
+### `reviews_pipeline` — enrichissement en micro-lots
+Toutes les 2 minutes, prend les 10 avis les plus anciens pas encore traités et :
+- calcule le **ratio d'utilité** (votes utiles / votes totaux) ;
+- **détecte la langue** (`langdetect`) ;
+- **prédit la note** avec BERT. Le titre de l'avis est répété devant le texte pour peser plus qu'un texte long et bruité ;
+- écrit le résultat dans `reviews_cleaned` et le temps de chaque étape dans `pipeline_runs`.
+
+### `kmeans_pipeline` — clustering et analyse par LLM
+Toutes les 10 minutes :
+- vectorise les avis en **TF-IDF** (1 000 termes, stop words anglais) ;
+- entraîne un **K-Means** pour k de 2 à 8 et garde le k au meilleur **score de silhouette** ;
+- extrait les mots les plus lourds de chaque centroïde ;
+- envoie au LLM, pour chaque cluster : taille, mots-clés (et ceux des autres clusters pour comparer), note moyenne donnée et prédite, part d'avis négatifs et positifs, 10 avis tirés au hasard. Le LLM répond par une synthèse et un avis d'analyste ;
+- met à jour le cluster de chaque avis.
+
+## Démarrage
+
+### Prérequis
+- Docker et Docker Compose (testé sous WSL 2)
+- Python 3.10+ sur l'hôte, pour le script de chargement
+- [Ollama](https://ollama.com) avec un modèle, par exemple `ollama pull gemma4:12b`. Optionnel : sans LLM, le clustering tourne sans les analyses.
+
+### Données
+Le projet utilise le jeu **Amazon product data** de Julian McAuley (UCSD), version 2014, sous-ensemble *5-core* de la catégorie *Cell Phones and Accessories* (194 439 avis).
+1. Téléchargez `reviews_Cell_Phones_and_Accessories_5.json.gz` depuis [la page du jeu de données](https://jmcauley.ucsd.edu/data/amazon/) ;
+2. Décompressez-le dans `data_source/` sous le nom `Cell_Phones_and_Accessories_5.json`.
+
+### Lancement
+```bash
+cp .env.example .env          # puis adapter LLM_BASE_URL si besoin
+docker compose up -d --build
+
+pip install clickhouse-driver
+python scripts/load_data.py --limit 5000   # échantillon ; sans --limit pour tout charger
+```
+
+| Service | URL |
+|---|---|
+| Tableaux de bord | http://localhost:5173 |
+| API (Swagger) | http://localhost:8010/docs |
+| Airflow | http://localhost:8080 (admin / mot de passe de `.env`) |
+
+Dans Airflow, activez `reviews_pipeline` et `kmeans_pipeline`. Les premiers résultats apparaissent après quelques minutes.
+
+Pour vérifier le LLM : `python scripts/test_llm.py`.
+
+### Configuration du LLM
+Le LLM est appelé par l'API compatible OpenAI. Il suffit de changer `LLM_BASE_URL` et `LLM_MODEL` dans `.env` :
+- Ollama sur la même machine : `http://host.docker.internal:11434/v1`
+- Ollama sur une autre machine (par exemple un PC avec GPU joint par Tailscale) : `https://<machine>.<tailnet>.ts.net:11434/v1`
+- Gemini à la place : renseigner `GOOGLE_AI`, puis dans `airflow/dags/kmeans_pipeline.py` décommenter les lignes `# [Gemini]` et commenter les lignes `# [Gemma]`.
+
+Avec Gemma 4, l'appel envoie `reasoning_effort: "none"` : sans ce réglage, le modèle consomme ses tokens en raisonnement et sa réponse arrive vide ou coupée.
+
+## API
+
+| Endpoint | Description |
+|---|---|
+| `GET /reviews`, `/reviews/{reviewer_id}` | Avis bruts, filtres par produit et par note |
+| `GET /products/stats`, `/products/{asin}/stats` | Statistiques par produit |
+| `GET /analytics/*` | Courbe de sentiment, meilleurs et pires produits, profils négatifs, langues, distribution, métriques du pipeline |
+| `GET /datascience/*` | Réel vs prédit, accuracy et RMSE, mots-clés et analyses des clusters, points 3D |
+
+## Structure
+
+```
+airflow/        image Airflow + DAG (reviews_pipeline, kmeans_pipeline)
+api/            API FastAPI
+frontend/       React + Vite (tableaux de bord, vue 3D)
+inference/      service d'inférence ONNX (expérimental, voir plus bas)
+init/           création des tables ClickHouse
+scripts/        chargement des données, tests du LLM
+data_source/    notebook d'exploration (données non versionnées)
+```
+
+## Limites et suites possibles
+- **Débit** : 10 avis toutes les 2 minutes, c'est volontairement un flux simulé. Il faudrait environ 27 jours pour traiter tout le jeu de données. Un lot de rattrapage plus gros accélérerait le démarrage.
+- **Service d'inférence ONNX** (`inference/`) : DistilBERT multilingue exporté en ONNX, chargé une fois et gardé en mémoire. Il est prévu pour remplacer le BERT rechargé à chaque exécution du DAG, mais il n'est pas encore branché au pipeline. Pour générer le modèle : `python inference/export_model.py`.
+- **Clustering** : il est recalculé sur tous les avis à chaque passage, et la projection 3D l'est à chaque appel d'API. C'est adapté à une démonstration, pas à des millions d'avis.
+- **Sécurité** : les identifiants par défaut (Airflow, ClickHouse sans mot de passe) sont prévus pour un usage local uniquement ; les ports sont publiés sur `127.0.0.1`.
+
+## Licence
+
+Code sous licence [MIT](LICENSE). Les données Amazon n'en font pas partie : elles restent soumises aux conditions de leurs auteurs (voir [Données](#données)).
