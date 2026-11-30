@@ -78,8 +78,12 @@ Toutes les 10 minutes :
 
 ### Données
 Le projet utilise le jeu **Amazon product data** de Julian McAuley (UCSD), version 2014, sous-ensemble *5-core* de la catégorie *Cell Phones and Accessories* (194 439 avis).
-1. Téléchargez `reviews_Cell_Phones_and_Accessories_5.json.gz` depuis [la page du jeu de données](https://jmcauley.ucsd.edu/data/amazon/) ;
-2. Décompressez-le dans `data_source/` sous le nom `Cell_Phones_and_Accessories_5.json`.
+```bash
+curl -L -o data_source/reviews.json.gz \
+  https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Cell_Phones_and_Accessories_5.json.gz
+gunzip -c data_source/reviews.json.gz > data_source/Cell_Phones_and_Accessories_5.json
+```
+Le fichier compressé fait 45 Mo, et environ 136 Mo une fois décompressé. La [page du jeu de données](https://cseweb.ucsd.edu/~jmcauley/datasets/amazon/links.html) liste les autres catégories et indique les articles à citer (He & McAuley, WWW 2016 ; McAuley et al., SIGIR 2015).
 
 ### Lancement
 ```bash
@@ -95,6 +99,7 @@ python scripts/load_data.py --limit 5000   # échantillon ; sans --limit pour to
 | Tableaux de bord | http://localhost:5173 |
 | API (Swagger) | http://localhost:8010/docs |
 | Airflow | http://localhost:8080 (admin / mot de passe de `.env`) |
+| ClickHouse (éditeur SQL) | http://localhost:8123/play (utilisateur `default`, sans mot de passe) |
 
 Dans Airflow, activez `reviews_pipeline` et `kmeans_pipeline`. Les premiers résultats apparaissent après quelques minutes.
 
