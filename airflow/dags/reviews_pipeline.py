@@ -1,6 +1,6 @@
 """
 DAG: reviews_pipeline
-Toutes les 2 min, récupère les 10 reviews non traitées les plus anciennes,
+Toutes les 2 min, récupère les BATCH_SIZE reviews non traitées les plus anciennes,
 calcule ratio_helpfull, détecte la langue, prédit la note via le service
 d'inférence ONNX (nlptown/bert-base-multilingual-uncased-sentiment, voir
 inference/), insère dans amazon.reviews_cleaned et enregistre les temps
@@ -29,7 +29,7 @@ CH_CONN = dict(
     password="",
 )
 
-BATCH_SIZE = 10
+BATCH_SIZE = 250  # ~50 ms/avis côté BERT → ~13 s par run
 
 # Service d'inférence ONNX (modèle chargé une fois, gardé en mémoire)
 INFERENCE_URL = os.environ.get("INFERENCE_URL", "http://inference:8001").rstrip("/")
