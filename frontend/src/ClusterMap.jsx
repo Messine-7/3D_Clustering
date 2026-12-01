@@ -2,9 +2,9 @@ import { useState, useRef, useMemo, useEffect } from 'react'
 import { Canvas, useThree, useFrame } from '@react-three/fiber'
 import { OrbitControls } from '@react-three/drei'
 import * as THREE from 'three'
-import { C, SERIES, FONT, TOOLTIP_BOX } from './theme'
+import { C, CLUSTER_SERIES, FONT, TOOLTIP_BOX } from './theme'
 
-const colorOf = c => SERIES[Number(c) % SERIES.length]
+export const colorOf = c => CLUSTER_SERIES[Number(c) % CLUSTER_SERIES.length]
 
 // Nom d'un cluster : le mot le plus pondéré de son nuage de mots. Si un autre
 // cluster porte déjà ce mot (cluster de plus petit numéro prioritaire), on prend le suivant.
@@ -69,40 +69,56 @@ function layoutWords(words) {
 //   dessinés en disques plats par un petit shader ; les liens d'un cluster tiennent
 //   dans UN seul objet LineSegments ;
 // - rendu à la demande quand la scène est immobile ; rotation lente au repos ;
-// - axes normalisés et clusters écartés du centre pour qu'ils ne se collent pas.
+// - axes normalisés, puis clusters séparés les uns des autres sans chevauchement.
 const HEIGHT = 560
 const RADIUS = 6             // demi-étendue de la scène, en unités monde
-const EXPLODE = 1.1          // écartement supplémentaire des clusters (0 = projection brute)
-const POINT_SIZE = 0.17      // diamètre d'un point, en unités monde
+const SEP_MARGIN = 1.1       // espace entre deux clusters, en multiple de la somme de leurs rayons
+const CLUSTER_SCALE = 0.25   // rayon d'un cluster = CLUSTER_SCALE × racine cubique de son nombre d'avis
+const PACK = 1.5             // écart initial des centres, en rayons moyens (la séparation corrige ensuite)
+const SEP_COVER = 0.9        // part des avis d'un cluster contenue dans sa sphère d'encombrement
+const POINT_SIZE = 0.11      // diamètre d'un point, en unités monde
 const FOV = 50
 const AUTO_ROTATE_SPEED = 0.3   // ≈ un tour en 3 min 20
 const RESUME_AFTER_MS = 2500    // reprise de la rotation après une manipulation
 const LABEL_FONT = `600 13px ${FONT}`
 
-// Arbre couvrant minimal (Prim) : relie chaque bulle à sa plus proche voisine du
-// même cluster, sans boucle. Donne la « constellation » de chaque cluster.
-function mstSegments(idx, pos) {
+// Graphe des 3 plus proches voisins : chaque bulle est reliée par 3 branches aux
+// bulles les plus proches de son cluster (une arête partagée n'est tracée qu'une fois).
+const NEIGHBORS = 3
+
+function knnSegments(idx, pos) {
   const n = idx.length
-  if (n < 2) return []
-  const inTree = new Uint8Array(n)
-  const dist = new Float64Array(n).fill(Infinity)
-  const from = new Int32Array(n).fill(-1)
-  dist[0] = 0
+  const k = Math.min(NEIGHBORS, n - 1)
+  if (k < 1) return []
+  const seen = new Set()
   const segs = []
-  for (let it = 0; it < n; it++) {
-    let u = -1, best = Infinity
-    for (let i = 0; i < n; i++) if (!inTree[i] && dist[i] < best) { best = dist[i]; u = i }
-    inTree[u] = 1
-    if (from[u] >= 0) segs.push([idx[from[u]], idx[u]])
-    const pu = pos[idx[u]]
-    for (let i = 0; i < n; i++) {
-      if (inTree[i]) continue
-      const q = pos[idx[i]]
-      const d = (q[0] - pu[0]) ** 2 + (q[1] - pu[1]) ** 2 + (q[2] - pu[2]) ** 2
-      if (d < dist[i]) { dist[i] = d; from[i] = u }
+  const bestD = new Float64Array(k), bestJ = new Int32Array(k)
+  for (let a = 0; a < n; a++) {
+    bestD.fill(Infinity); bestJ.fill(-1)
+    const pa = pos[idx[a]]
+    for (let b = 0; b < n; b++) {
+      if (b === a) continue
+      const q = pos[idx[b]]
+      const d = (q[0] - pa[0]) ** 2 + (q[1] - pa[1]) ** 2 + (q[2] - pa[2]) ** 2
+      if (d >= bestD[k - 1]) continue
+      let m = k - 1                          // insertion triée dans les k meilleurs
+      while (m > 0 && bestD[m - 1] > d) { bestD[m] = bestD[m - 1]; bestJ[m] = bestJ[m - 1]; m-- }
+      bestD[m] = d; bestJ[m] = b
+    }
+    for (let m = 0; m < k; m++) {
+      const b = bestJ[m]
+      if (b < 0) continue
+      const key = a < b ? a * n + b : b * n + a
+      if (seen.has(key)) continue
+      seen.add(key)
+      segs.push([idx[a], idx[b], bestD[m]])
     }
   }
-  return segs
+  // Un avis isolé loin de son cluster tracerait un long trait à travers la vue :
+  // on ne garde que les liens jusqu'à 3 fois la longueur médiane du cluster.
+  const d2 = segs.map(s => s[2]).sort((x, y) => x - y)
+  const maxD2 = (d2[Math.floor(d2.length / 2)] ?? 0) * 9
+  return segs.filter(s => s[2] <= maxD2).map(([i, j]) => [i, j])
 }
 
 function layout3D(points) {
@@ -117,11 +133,53 @@ function layout3D(points) {
   points.forEach((p, i) => (members[p.cluster] ??= []).push(i))
   const centerOf = (idx, arr) => [0, 1, 2].map(k => idx.reduce((s, i) => s + arr[i][k], 0) / idx.length)
 
-  const exploded = norm.slice()
-  Object.values(members).forEach(idx => {
+  // Séparation des clusters : chaque cluster est une sphère (rayon couvrant 90 %
+  // de ses avis). Les sphères qui se chevauchent sont repoussées l'une de l'autre
+  // jusqu'à ne plus se toucher ; chaque cluster est déplacé d'un bloc, sa forme
+  // interne est conservée. Un cluster générique, au centre du nuage, ne reste donc
+  // plus noyé au milieu des autres.
+  //
+  // Avant cela, deux corrections de lisibilité :
+  // - taille : chaque cluster est remis à l'échelle pour que son rayon suive la
+  //   racine cubique de son nombre d'avis (densité de bulles homogène, liens visibles) ;
+  // - rapprochement : les centres sont ramenés vers le milieu en gardant leur
+  //   direction ; la séparation ci-dessous écarte ensuite juste ce qu'il faut.
+  const groups = Object.values(members).map(idx => {
     const c = centerOf(idx, norm)
-    idx.forEach(i => { exploded[i] = norm[i].map((v, k) => v + c[k] * EXPLODE) })
+    const d = idx.map(i => Math.hypot(norm[i][0] - c[0], norm[i][1] - c[1], norm[i][2] - c[2])).sort((a, b) => a - b)
+    const r0 = d[Math.floor((d.length - 1) * SEP_COVER)] || 0.1
+    const r = CLUSTER_SCALE * Math.cbrt(idx.length)
+    return { idx, orig: c, s: r / r0, c: c.slice(), r }
   })
+  const meanR = groups.reduce((s, g) => s + g.r, 0) / (groups.length || 1)
+  const spread = Math.max(...groups.map(g => Math.hypot(...g.orig))) || 1
+  groups.forEach(g => { g.c = g.orig.map(v => (v / spread) * meanR * PACK) })
+  for (let it = 0; it < 300; it++) {
+    let moved = false
+    for (let a = 0; a < groups.length; a++) {
+      for (let b = a + 1; b < groups.length; b++) {
+        const A = groups[a], B = groups[b]
+        let dir = [0, 1, 2].map(k => B.c[k] - A.c[k])
+        let d = Math.hypot(...dir)
+        const need = (A.r + B.r) * SEP_MARGIN
+        if (d >= need) continue
+        if (d < 1e-6) { dir = [Math.cos(a + b), Math.sin(a + b), 0.3]; d = Math.hypot(...dir) }
+        // Le plus gros cluster bouge moins que le petit
+        const wA = B.idx.length / (A.idx.length + B.idx.length), wB = 1 - wA
+        const push = (need - d) / d
+        for (let k = 0; k < 3; k++) { A.c[k] -= dir[k] * push * wA; B.c[k] += dir[k] * push * wB }
+        moved = true
+      }
+    }
+    if (!moved) break
+  }
+  const exploded = norm.slice()
+  groups.forEach(g => {
+    g.idx.forEach(i => { exploded[i] = norm[i].map((v, k) => g.c[k] + (v - g.orig[k]) * g.s) })
+  })
+  // Recentrage : le nuage reste au centre de la rotation
+  const gc = [0, 1, 2].map(k => exploded.reduce((s, q) => s + q[k], 0) / n)
+  exploded.forEach((q, i) => { exploded[i] = q.map((v, k) => v - gc[k]) })
   const ext = Math.max(...exploded.map(q => Math.max(...q.map(Math.abs)))) || 1
   const pos = exploded.map(q => q.map(v => (v / ext) * RADIUS))
 
@@ -131,7 +189,7 @@ function layout3D(points) {
     const d = idx.map(i => Math.hypot(pos[i][0] - center[0], pos[i][1] - center[1], pos[i][2] - center[2])).sort((a, b) => a - b)
     return { cluster: Number(c), center, radius: d[Math.floor(d.length * 0.85)] ?? 0 }
   })
-  const segs = Object.values(members).flatMap(idx => mstSegments(idx, pos))
+  const segs = Object.values(members).flatMap(idx => knnSegments(idx, pos))
   return { pos, clusters, segs }
 }
 
@@ -159,6 +217,7 @@ const FRAG = /* glsl */`
     if (d > 0.5) discard;
     vec3 col = d < 0.44 ? vColor : uHalo;      // disque plat + liseré clair fin
     gl_FragColor = vec4(col, vAlpha * smoothstep(0.5, 0.47, d));
+    #include <colorspace_fragment>
   }
 `
 
@@ -232,7 +291,7 @@ function Links({ points, pos, segs, selected }) {
 
   return (
     <lineSegments geometry={geometry}>
-      <lineBasicMaterial vertexColors transparent opacity={0.5} depthWrite={false} />
+      <lineBasicMaterial vertexColors transparent opacity={0.7} depthWrite={false} />
     </lineSegments>
   )
 }
@@ -303,9 +362,7 @@ function LabelLayout({ layout, names, labelRefs, panelOpen }) {
       const sx = dx >= 0 ? 1 : -1, sy = dy >= 0 ? 1 : -1
       const quads = [[sx, sy], [sx, -sy], [-sx, sy], [-sx, -sy]]
 
-      const tryPlace = (qi, k) => {
-        const [qx, qy] = quads[qi]
-        const L = rs + 18 + k * 22
+      const tryPlace = (qx, qy, L) => {
         const ex = c[0] + qx * L * Math.SQRT1_2, ey = c[1] + qy * L * Math.SQRT1_2
         const ux = ex + qx * (tw + 8)
         const x0 = Math.min(ex, ux), x1 = Math.max(ex, ux), y0 = ey - 20, y1 = ey + 2
@@ -314,20 +371,23 @@ function LabelLayout({ layout, names, labelRefs, panelOpen }) {
         return { ex, ey, ux, qx, box: [x0, y0, x1, y1] }
       }
 
-      // Le placement précédent est gardé tant qu'il reste valable : pas de saut à chaque image
-      const prev = memo.current[cl.cluster]
-      let best = prev ? tryPlace(prev.qi, prev.k) : null
-      if (best) best.key = prev
-      for (let qi = 0; qi < 4 && !best; qi++) {
-        for (let k = 0; k < 8 && !best; k++) {
-          const r = tryPlace(qi, k)
-          if (r) best = { ...r, key: { qi, k } }
+      // Diagonale la plus courte possible : on part tout près du centre et on
+      // allonge par petits pas ; à chaque longueur, les 4 diagonales sont testées
+      // (celle de l'image précédente en premier, pour éviter que le titre saute).
+      const prevQ = memo.current[cl.cluster]
+      const order = prevQ ? [prevQ, ...quads.filter(q => q[0] !== prevQ[0] || q[1] !== prevQ[1])] : quads
+      const L_MIN = 14, L_STEP = 4, L_MAX = Math.max(rs * 2.5, 120) + 60
+      let best = null
+      for (let L = L_MIN; L <= L_MAX && !best; L += L_STEP) {
+        for (const q of order) {
+          const r = tryPlace(q[0], q[1], L)
+          if (r) { best = { ...r, key: q }; break }
         }
       }
       if (!best) {
         // Aucun emplacement libre : diagonale principale, au plus loin, ramenée dans le cadre
         const [qx, qy] = quads[0]
-        const L = rs + 18 + 7 * 22
+        const L = L_MAX
         const ex = Math.min(W - tw - 16, Math.max(tw + 16, c[0] + qx * L * Math.SQRT1_2))
         const ey = Math.min(H - 6, Math.max(26, c[1] + qy * L * Math.SQRT1_2))
         best = { ex, ey, ux: ex + qx * (tw + 8), qx, box: [ex, ey - 20, ex, ey], key: null }
@@ -357,7 +417,7 @@ function AutoRotateControls({ autoRotate, onStart, onEnd }) {
   )
 }
 
-function WordCloudPanel({ cluster, name, words, description, onClose }) {
+function WordCloudPanel({ cluster, name, words, avgPredict, nReviews, description, onClose }) {
   const { placed, viewBox } = useMemo(() => layoutWords(words), [words])
   const color = colorOf(cluster)
 
@@ -383,6 +443,19 @@ function WordCloudPanel({ cluster, name, words, description, onClose }) {
         <button className="icon-btn" onClick={onClose} aria-label="Fermer">×</button>
       </div>
 
+      {/* Note moyenne prédite par BERT sur les avis du cluster */}
+      {avgPredict != null && (
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, marginBottom: 14 }}>
+          <span style={{ fontSize: 26, fontWeight: 800, letterSpacing: -0.5, color: C.encre }}>
+            {avgPredict.toLocaleString('fr-FR', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}
+            <span style={{ fontSize: 14, fontWeight: 600, color: C.texte2 }}> / 5</span>
+          </span>
+          <span style={{ fontSize: 13, color: C.texte2 }}>
+            note moyenne prédite · {nReviews.toLocaleString('fr-FR')} avis
+          </span>
+        </div>
+      )}
+
       {/* Nuage de mots, posé dans un creux */}
       <div className="well" style={{ padding: '14px 12px', background: C.creux }}>
         <svg viewBox={viewBox} width="100%" style={{ display: 'block', maxHeight: 210 }}>
@@ -398,7 +471,7 @@ function WordCloudPanel({ cluster, name, words, description, onClose }) {
                 fontFamily: FONT,
                 fontWeight: p.n > 0.6 ? 800 : p.n > 0.3 ? 600 : 400,
                 letterSpacing: p.n > 0.6 ? '-0.04em' : 0,
-                fill: p.rank === 0 ? C.acier : C.encre,
+                fill: p.rank === 0 ? color : C.encre,
                 fillOpacity: p.rank === 0 ? 1 : 0.45 + p.n * 0.55,
                 userSelect: 'none',
               }}
@@ -448,8 +521,7 @@ function PointTooltip({ point, name, pos }) {
         « {point.text} »
       </div>
       <div style={{ fontSize: 12, color: C.texte2, display: 'flex', gap: 16 }}>
-        <span>Réel <span style={{ color: C.encre }}>{stars(point.overall)}</span></span>
-        <span>Prédit <span style={{ color: C.acier }}>{stars(point.overall_predict)}</span></span>
+        <span>Note prédite <span style={{ color: C.encre }}>{stars(point.overall_predict)}</span></span>
       </div>
     </div>
   )
@@ -466,6 +538,16 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
   const resumeTimer = useRef(null)
 
   const layout = useMemo(() => (points?.length ? layout3D(points) : null), [points])
+  // Note moyenne prédite et nombre d'avis par cluster (panneau du cluster sélectionné)
+  const clusterStats = useMemo(() => {
+    const acc = {}
+    ;(points || []).forEach(p => {
+      if (!(p.overall_predict > 0)) return
+      const a = (acc[p.cluster] ??= { sum: 0, n: 0 })
+      a.sum += p.overall_predict; a.n += 1
+    })
+    return Object.fromEntries(Object.entries(acc).map(([c, a]) => [c, { avg: a.sum / a.n, n: a.n }]))
+  }, [points])
   const names = useMemo(() => {
     const out = {}
     layout?.clusters.forEach(c => { out[c.cluster] = clusterName(keywords, c.cluster) })
@@ -545,16 +627,15 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
               <polyline
                 ref={el => { (labelRefs.current[cl.cluster] ??= {}).line = el }}
                 fill="none"
-                stroke={isSel ? C.acier : C.encre}
-                strokeWidth={1}
-                strokeOpacity={0.7}
+                stroke={colorOf(cl.cluster)}
+                strokeWidth={isSel ? 2 : 1.4}
               />
               <text
                 ref={el => { (labelRefs.current[cl.cluster] ??= {}).text = el }}
                 onClick={() => pick(cl.cluster)}
                 style={{
                   font: LABEL_FONT,
-                  fill: isSel ? C.acier : C.encre,
+                  fill: C.encre,
                   pointerEvents: 'auto',
                   cursor: 'pointer',
                   userSelect: 'none',
@@ -576,6 +657,8 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
           cluster={selectedCluster}
           name={names[selectedCluster] ?? clusterName(keywords, selectedCluster)}
           words={selectedWords}
+          avgPredict={clusterStats[selectedCluster]?.avg ?? null}
+          nReviews={clusterStats[selectedCluster]?.n ?? 0}
           description={descriptions[String(selectedCluster)] ?? null}
           onClose={() => onSelectCluster(null)}
         />

@@ -13,7 +13,12 @@ COPY export_model.py .
 ENV MODEL_DIR=/build/models/sentiment_onnx
 RUN python export_model.py
 
-# ── Étape 2 : service d'inférence, sans PyTorch ──────────────────────────────
+# Modèle d'embeddings (clustering sémantique), étape séparée : l'export BERT reste en cache
+COPY export_embedding.py .
+ENV EMB_DIR=/build/models/embedding_onnx
+RUN python export_embedding.py
+
+# ── Étape 2 : service d'inférence (note BERT, embeddings, UMAP), sans PyTorch ──
 FROM python:3.12-slim
 
 WORKDIR /app
@@ -23,6 +28,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 ENV MODEL_DIR=/app/models/sentiment_onnx
 COPY --from=export /build/models/sentiment_onnx ${MODEL_DIR}
+ENV EMB_DIR=/app/models/embedding_onnx
+COPY --from=export /build/models/embedding_onnx ${EMB_DIR}
 COPY app.py .
 
 EXPOSE 8001

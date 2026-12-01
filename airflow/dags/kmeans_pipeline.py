@@ -1,10 +1,21 @@
 """
-DAG: kmeans_pipeline
-Toutes les 10 min, sélectionne k optimal par score de silhouette (k=2..8),
-entraîne un K-Means, stocke les top mots par cluster dans cluster_keywords,
-projette les avis en 3D (TruncatedSVD sur la même matrice TF-IDF que le K-Means,
-table cluster_points), fait synthétiser et juger chaque cluster par un LLM
-(cluster_descriptions) et met à jour cat_neighborh dans reviews_cleaned.
+DAG: kmeans_pipeline (le nom est historique : le clustering n'est plus un K-Means)
+
+Toutes les 10 min, regroupe les avis par sens, selon la méthode embeddings + UMAP +
+HDBSCAN (celle de BERTopic), qui ne dépend ni de la langue ni du jeu de données :
+
+1. embeddings : chaque avis devient un vecteur de sens (service inference, modèle
+   multilingue). Les vecteurs sont gardés dans review_embeddings : seuls les
+   nouveaux avis sont encodés à chaque run ;
+2. UMAP 5D : réduction qui garde le voisinage local des avis ;
+3. HDBSCAN : trouve seul le nombre de clusters et laisse les avis isolés en bruit
+   (cluster -1) au lieu de les forcer dans un fourre-tout ;
+4. mots-clés discriminants : mots plus fréquents dans le cluster que dans les
+   autres (un mot présent partout, comme « phone », sort de lui-même, sans liste) ;
+5. UMAP 3D : coordonnées de la vue 3D (table cluster_points) ;
+6. LLM : synthèse et avis d'analyste par cluster (cluster_descriptions).
+
+Met aussi à jour cat_neighborh dans reviews_cleaned (-1 = bruit).
 """
 
 from airflow import DAG
@@ -15,10 +26,18 @@ DEFAULT_ARGS = {"owner": "airflow", "retries": 0}
 
 CH_CONN = dict(host="clickhouse", port=9000, database="amazon", user="default", password="")
 
-MAX_TFIDF_FEATURES = 1000
-K_MIN, K_MAX = 2, 8
 TOP_WORDS = 25           # mots stockés pour le nuage de mots
 PROMPT_WORDS = 10        # mots transmis au LLM
+
+EMBED_BATCH = 200        # avis envoyés par appel à /embed
+UMAP_NEIGHBORS = 15      # taille du voisinage local gardé par UMAP
+CLUSTER_DIMS = 5         # dimensions de l'espace où HDBSCAN cherche les clusters
+MIN_CLUSTER_SHARE = 0.015  # un cluster fait au moins 1,5 % des avis…
+MIN_CLUSTER_FLOOR = 25     # …et au moins 25 avis
+MIN_SAMPLES = 10           # densité exigée : plus haut = plus d'avis classés en bruit
+MIN_MEMBERSHIP = 0.4      # confiance HDBSCAN minimale pour rester dans un cluster
+MAX_CLUSTER_SHARE = 0.25   # un cluster plus gros est redécoupé : pas de cluster fourre-tout
+VIEW_TARGET_WEIGHT = 0.5   # vue 3D : poids des clusters dans UMAP (0 = ignorés, 1 = dominants)
 
 
 def run_kmeans(**_context):
@@ -26,17 +45,17 @@ def run_kmeans(**_context):
     import random
     import time
     import numpy as np
+    import requests
     from clickhouse_driver import Client
-    from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.cluster import KMeans
-    from sklearn.decomposition import TruncatedSVD
-    from sklearn.metrics import silhouette_score
+    from sklearn.cluster import HDBSCAN
+    from sklearn.feature_extraction.text import CountVectorizer
     from collections import defaultdict
 
+    inference_url = os.environ.get("INFERENCE_URL", "http://inference:8001").rstrip("/")
     client = Client(**CH_CONN)
     t_start = time.perf_counter()
 
-    # Temps d'exécution de chaque run (K-Means et LLM), affichés dans le dashboard
+    # Temps d'exécution de chaque run, affichés dans l'onglet Monitoring
     client.execute("""
         CREATE TABLE IF NOT EXISTS kmeans_runs (
             run_at      DateTime,
@@ -48,6 +67,9 @@ def run_kmeans(**_context):
             t_total_ms  UInt32
         ) ENGINE = MergeTree() ORDER BY run_at
     """)
+    client.execute("ALTER TABLE kmeans_runs ADD COLUMN IF NOT EXISTS t_embed_ms UInt32 DEFAULT 0")
+    client.execute("ALTER TABLE kmeans_runs ADD COLUMN IF NOT EXISTS n_noise UInt32 DEFAULT 0")
+    client.execute("ALTER TABLE kmeans_runs ADD COLUMN IF NOT EXISTS method String DEFAULT 'kmeans'")
 
     client.execute("""
         CREATE TABLE IF NOT EXISTS cluster_keywords (
@@ -57,70 +79,154 @@ def run_kmeans(**_context):
         ) ENGINE = ReplacingMergeTree()
         ORDER BY (cluster_id, word)
     """)
+    client.execute("""
+        CREATE TABLE IF NOT EXISTS review_embeddings (
+            reviewerID     String,
+            asin           String,
+            unixReviewTime DateTime,
+            model          String,
+            embedding      Array(Float32)
+        ) ENGINE = ReplacingMergeTree()
+        ORDER BY (model, reviewerID, asin, unixReviewTime)
+    """)
 
     rows = client.execute(
-        "SELECT reviewerID, asin, reviewText, overall, overall_predict, unixReviewTime FROM reviews_cleaned"
+        "SELECT reviewerID, asin, reviewText, overall, overall_predict, unixReviewTime "
+        "FROM reviews_cleaned WHERE reviewText != '' "
+        # Ordre fixe : UMAP et HDBSCAN dépendent de l'ordre des avis, sans ORDER BY
+        # deux runs sur les mêmes données pouvaient donner des clusters différents.
+        "ORDER BY reviewerID, asin, unixReviewTime"
     )
-    if not rows:
-        print("reviews_cleaned est vide. Skip.")
+    if len(rows) < MIN_CLUSTER_FLOOR * 2:
+        print(f"Pas assez de données ({len(rows)} avis). Skip.")
         return
-    if len(rows) < K_MIN * 2:
-        print(f"Pas assez de données ({len(rows)} lignes). Skip.")
-        return
-
     texts = [r[2] for r in rows]
-    vectorizer = TfidfVectorizer(
-        max_features=MAX_TFIDF_FEATURES, stop_words="english", min_df=1, max_df=0.95
-    )
-    X = vectorizer.fit_transform(texts)
-    feature_names = vectorizer.get_feature_names_out()
 
-    # ── Sélection de k par silhouette ─────────────────────────────────────
-    k_max = min(K_MAX, len(rows) // 2)
+    # ── 1. Embeddings, avec cache ─────────────────────────────────────────
+    t_embed_start = time.perf_counter()
+    health = requests.get(f"{inference_url}/health", timeout=30).json()
+    emb_model = health.get("embedding_model")
+    if not emb_model:
+        raise RuntimeError("Le service inference n'a pas de modèle d'embeddings (reconstruire l'image).")
 
-    km0 = KMeans(n_clusters=K_MIN, random_state=42, n_init=5, max_iter=100)
-    best_labels = km0.fit_predict(X)
-    best_score = silhouette_score(X, best_labels, sample_size=min(500, len(rows)), random_state=42)
-    best_k = K_MIN
-    print(f"  k={K_MIN} → silhouette={best_score:.4f}")
+    cached = {
+        (r[0], r[1], r[2]): r[3]
+        for r in client.execute(
+            "SELECT reviewerID, asin, unixReviewTime, embedding FROM review_embeddings FINAL "
+            "WHERE model = %(m)s", {"m": emb_model},
+        )
+    }
+    keys = [(r[0], r[1], r[5]) for r in rows]
+    missing = [i for i, k in enumerate(keys) if k not in cached]
+    print(f"Embeddings : {len(rows) - len(missing)} en cache, {len(missing)} à calculer ({emb_model}).")
+    for start in range(0, len(missing), EMBED_BATCH):
+        chunk = missing[start:start + EMBED_BATCH]
+        resp = requests.post(f"{inference_url}/embed", json={"texts": [texts[i] for i in chunk]}, timeout=600)
+        resp.raise_for_status()
+        vecs = resp.json()["embeddings"]
+        client.execute(
+            "INSERT INTO review_embeddings (reviewerID, asin, unixReviewTime, model, embedding) VALUES",
+            [(*keys[i], emb_model, v) for i, v in zip(chunk, vecs)],
+        )
+        for i, v in zip(chunk, vecs):
+            cached[keys[i]] = v
+    E = np.asarray([cached[k] for k in keys], dtype=np.float32)
+    t_embed_ms = int((time.perf_counter() - t_embed_start) * 1000)
+    print(f"Embeddings prêts en {t_embed_ms / 1000:.1f} s : matrice {E.shape}.")
 
-    for k in range(K_MIN + 1, k_max + 1):
-        km = KMeans(n_clusters=k, random_state=42, n_init=5, max_iter=100)
-        lbls = km.fit_predict(X)
-        score = silhouette_score(X, lbls, sample_size=min(500, len(rows)), random_state=42)
-        print(f"  k={k} → silhouette={score:.4f}")
-        if score > best_score:
-            best_score, best_k, best_labels = score, k, lbls
+    t_cluster_start = time.perf_counter()
 
-    print(f"k optimal : {best_k} (silhouette={best_score:.4f})")
-    labels = best_labels
+    def umap(n_components, min_dist, labels=None):
+        payload = {"vectors": E.tolist(), "n_components": n_components,
+                   "n_neighbors": UMAP_NEIGHBORS, "min_dist": min_dist, "metric": "cosine"}
+        if labels is not None:
+            payload.update(labels=[int(l) for l in labels], target_weight=VIEW_TARGET_WEIGHT)
+        resp = requests.post(
+            f"{inference_url}/umap",
+            json=payload,
+            timeout=900,
+        )
+        resp.raise_for_status()
+        return np.asarray(resp.json()["coords"], dtype=np.float32)
 
-    # ── Top mots par cluster (centroïde TF-IDF) ───────────────────────────
+    # ── 2-3. UMAP 5D puis HDBSCAN ─────────────────────────────────────────
+    # min_dist = 0 : UMAP tasse les avis voisins, ce qui aide HDBSCAN à trouver des densités
+    X_cluster = umap(CLUSTER_DIMS, 0.0)
+    min_cluster_size = max(MIN_CLUSTER_FLOOR, int(len(rows) * MIN_CLUSTER_SHARE))
+    hdb = HDBSCAN(
+        min_cluster_size=min_cluster_size,
+        min_samples=MIN_SAMPLES,
+        cluster_selection_method="eom",
+        # Sans plafond, « eom » garde parfois un cluster de 60 % des avis qui mêle
+        # chargeurs, étuis et avis génériques : il est alors redécoupé.
+        max_cluster_size=int(len(rows) * MAX_CLUSTER_SHARE),
+    ).fit(X_cluster)
+    # Rattachés de justesse : HDBSCAN relie un avis à un cluster de proche en proche,
+    # si bien qu'un avis hors sujet (un compteur électrique dans le cluster iTorch)
+    # peut y entrer par une chaîne de voisins. Sous MIN_MEMBERSHIP de confiance,
+    # l'avis passe en bruit.
+    raw_labels = np.where(hdb.probabilities_ < MIN_MEMBERSHIP, -1, hdb.labels_)
+    n_weak = int(((hdb.labels_ >= 0) & (hdb.probabilities_ < MIN_MEMBERSHIP)).sum())
+    print(f"{n_weak} avis rattachés de justesse passés en bruit (confiance < {MIN_MEMBERSHIP}).")
+
+    # Numérotation par taille décroissante : le plus gros cluster est le 0
+    sizes = defaultdict(int)
+    for l in raw_labels:
+        if l >= 0:
+            sizes[int(l)] += 1
+    if not sizes:
+        print("HDBSCAN n'a trouvé aucun cluster. Skip.")
+        return
+    remap = {old: new for new, (old, _) in enumerate(sorted(sizes.items(), key=lambda kv: -kv[1]))}
+    labels = np.asarray([remap.get(int(l), -1) for l in raw_labels])
+    cluster_ids = sorted(remap.values())
+    best_k = len(cluster_ids)
+    n_noise = int((labels == -1).sum())
+    print(f"HDBSCAN (taille min {min_cluster_size}) : {best_k} clusters, "
+          f"{n_noise} avis en bruit ({n_noise / len(rows):.0%}).")
+
+    # ── 4. Mots-clés discriminants ────────────────────────────────────────
+    # Un mot représente un cluster s'il y est plus fréquent qu'ailleurs. Score :
+    #   p(mot | cluster) × log( p(mot | cluster) / p(mot | autres clusters) )
+    # (contribution du mot à la divergence de Kullback-Leibler entre le cluster et
+    # le reste). Un mot présent partout au même rythme (« phone », « great ») a un
+    # rapport proche de 1, donc un score nul : aucune liste de mots à maintenir.
+    # Le c-TF-IDF classique de BERTopic, lui, laisse remonter ces mots fréquents.
+    docs = [" ".join(texts[i] for i in np.flatnonzero(labels == cid)) for cid in cluster_ids]
+    cv = CountVectorizer(stop_words="english", token_pattern=r"(?u)\b[^\W\d_]{3,}\b", min_df=1)
+    counts = cv.fit_transform(docs).toarray().astype(np.float64)    # (clusters, mots)
+    words = cv.get_feature_names_out()
+    totals = counts.sum(axis=1, keepdims=True)
+    alpha = 1.0                                                      # lissage des mots absents
+    p_in = (counts + alpha) / (totals + alpha * counts.shape[1])
+    rest = counts.sum(axis=0, keepdims=True) - counts
+    p_out = (rest + alpha) / (rest.sum(axis=1, keepdims=True) + alpha * counts.shape[1])
+    scores_all = p_in * np.log(p_in / p_out)
+    scores_all[counts < 5] = 0                                       # mot trop rare dans le cluster
+
     keyword_rows = []
-    for cid in range(best_k):
-        mask = labels == cid
-        if not mask.any():
-            continue
-        centroid = np.asarray(X[mask].mean(axis=0)).flatten()
-        for idx in centroid.argsort()[-TOP_WORDS:][::-1]:
-            keyword_rows.append((cid, feature_names[idx], float(centroid[idx])))
+    for row_idx, cid in enumerate(cluster_ids):
+        scores = scores_all[row_idx]
+        for idx in scores.argsort()[-TOP_WORDS:][::-1]:
+            if scores[idx] > 0:
+                keyword_rows.append((cid, str(words[idx]), float(scores[idx])))
 
     client.execute("ALTER TABLE cluster_keywords DELETE WHERE 1=1 SETTINGS mutations_sync=1")
     if keyword_rows:
-        client.execute(
-            "INSERT INTO cluster_keywords (cluster_id, word, score) VALUES", keyword_rows
-        )
+        client.execute("INSERT INTO cluster_keywords (cluster_id, word, score) VALUES", keyword_rows)
     print(f"{len(keyword_rows)} mots-clés stockés pour {best_k} clusters.")
 
-    # ── Coordonnées 3D pour le dashboard ──────────────────────────────────
-    # Projection de la matrice TF-IDF utilisée par le K-Means sur ses 3 axes
-    # principaux : la vue 3D montre l'espace même dans lequel les clusters ont été formés.
+    # ── 5. Coordonnées 3D pour le dashboard ───────────────────────────────
+    # UMAP semi-supervisé : les avis d'un même cluster restent groupés dans la vue,
+    # au lieu de former des îlots dispersés reliés par de longs traits.
+    coords = umap(3, 0.1, labels)
+    client.execute("DROP TABLE IF EXISTS cluster_points")
     client.execute("""
-        CREATE TABLE IF NOT EXISTS cluster_points (
+        CREATE TABLE cluster_points (
             reviewerID      String,
             asin            String,
             unixReviewTime  DateTime,
-            cluster         UInt8,
+            cluster         Int16,
             x               Float32,
             y               Float32,
             z               Float32,
@@ -129,23 +235,18 @@ def run_kmeans(**_context):
             text            String
         ) ENGINE = MergeTree() ORDER BY (cluster, asin)
     """)
-    n_comp = min(3, X.shape[1] - 1, X.shape[0] - 1)
-    coords = TruncatedSVD(n_components=n_comp, random_state=42).fit_transform(X)
-    if n_comp < 3:
-        coords = np.hstack([coords, np.zeros((coords.shape[0], 3 - n_comp))])
     point_rows = [
         (r[0], r[1], r[5], int(labels[i]),
          float(coords[i][0]), float(coords[i][1]), float(coords[i][2]),
          float(r[3]), int(r[4]), r[2][:80] + ("..." if len(r[2]) > 80 else ""))
-        for i, r in enumerate(rows) if r[2]
+        for i, r in enumerate(rows)
     ]
-    client.execute("TRUNCATE TABLE cluster_points")
     client.execute(
         "INSERT INTO cluster_points (reviewerID, asin, unixReviewTime, cluster, x, y, z, "
         "overall, overall_predict, text) VALUES", point_rows
     )
     print(f"{len(point_rows)} points 3D stockés.")
-    t_kmeans_ms = int((time.perf_counter() - t_start) * 1000)
+    t_kmeans_ms = int((time.perf_counter() - t_cluster_start) * 1000)
     t_llm_ms = 0
     llm_used = ""
 
@@ -196,7 +297,7 @@ def run_kmeans(**_context):
                     keywords_by_cluster[kcid].append(word)
 
             description_rows = []
-            for cid in range(best_k):
+            for cid in cluster_ids:
                 members = [rows[i] for i in range(len(rows)) if labels[i] == cid]
                 if not members:
                     continue
@@ -216,10 +317,11 @@ def run_kmeans(**_context):
                 formatted = "\n".join(f'- [{int(r[3])}★] "{r[2][:300]}"' for r in sample)
 
                 prompt = (
-                    "Tu es analyste data. Un K-Means sur TF-IDF a regroupé des avis Amazon "
+                    "Tu es analyste data. Un clustering sémantique (embeddings, UMAP, HDBSCAN) "
+                    "a regroupé des avis Amazon "
                     "(catégorie téléphones et accessoires). Voici l'un des groupes.\n\n"
                     f"Cluster {cid} : {size} avis sur {len(rows)} ({share:.0f} %)\n"
-                    f"Mots-clés TF-IDF : {own_keywords}\n"
+                    f"Mots-clés distinctifs : {own_keywords}\n"
                     f"Note moyenne donnée par les clients : {avg_real:.2f}/5 "
                     f"({pct_low:.0f} % de 1-2★, {pct_high:.0f} % de 4-5★)\n"
                     "\n"
@@ -262,13 +364,16 @@ def run_kmeans(**_context):
         # [Gemini] print("GOOGLE_AI non défini, descriptions IA ignorées.")
         print("LLM_BASE_URL non défini, descriptions IA ignorées.")  # [Gemma]
 
-    # ── Mise à jour de cat_neighborh ──────────────────────────────────────
+    # ── Mise à jour de cat_neighborh (-1 = bruit ou avis vide) ───────────
+    client.execute("ALTER TABLE reviews_cleaned UPDATE cat_neighborh = -1 WHERE 1 SETTINGS mutations_sync = 1")
     cluster_groups = defaultdict(list)
     for i, label in enumerate(labels):
         r = rows[i]
         cluster_groups[int(label)].append((r[0].replace("'", "''"), r[1].replace("'", "''"), r[5]))
 
     for cid, members in cluster_groups.items():
+        if cid < 0:
+            continue
         in_values = ", ".join(f"('{rid}', '{asin}', '{ts}')" for rid, asin, ts in members)
         client.execute(
             f"ALTER TABLE reviews_cleaned UPDATE cat_neighborh = {cid} "
@@ -279,7 +384,8 @@ def run_kmeans(**_context):
 
     from datetime import timezone
     client.execute(
-        "INSERT INTO kmeans_runs (run_at, n_reviews, n_clusters, llm_model, t_kmeans_ms, t_llm_ms, t_total_ms) VALUES",
+        "INSERT INTO kmeans_runs (run_at, n_reviews, n_clusters, llm_model, t_kmeans_ms, t_llm_ms, "
+        "t_total_ms, t_embed_ms, n_noise, method) VALUES",
         [{
             "run_at":      datetime.now(timezone.utc).replace(tzinfo=None),
             "n_reviews":   len(rows),
@@ -288,9 +394,12 @@ def run_kmeans(**_context):
             "t_kmeans_ms": t_kmeans_ms,
             "t_llm_ms":    t_llm_ms,
             "t_total_ms":  int((time.perf_counter() - t_start) * 1000),
+            "t_embed_ms":  t_embed_ms,
+            "n_noise":     n_noise,
+            "method":      "umap_hdbscan",
         }],
     )
-    print(f"K-Means terminé : {len(rows)} reviews en {best_k} clusters.")
+    print(f"Clustering terminé : {len(rows)} avis, {best_k} clusters, {n_noise} en bruit.")
 
 
 with DAG(

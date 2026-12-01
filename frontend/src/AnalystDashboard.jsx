@@ -1,9 +1,9 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import {
   LineChart, Line, Bar, BarChart, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts'
-import ClusterMap, { clusterName } from './ClusterMap'
+import ClusterMap, { clusterName, colorOf } from './ClusterMap'
 import { C, SERIES, STEEL_RAMP, GRID, AXIS, TT } from './theme'
 
 const REFRESH_MS = 30_000
@@ -85,33 +85,33 @@ export default function AnalystDashboard() {
   const worst10  = worstProducts ?? []
   const distTotal = (distribution || []).reduce((s, d) => s + d.count, 0)
 
+  // HDBSCAN laisse en bruit (cluster -1) les avis qui n'appartiennent à aucun groupe dense :
+  // ils sont comptés mais pas affichés dans la vue 3D
+  const allPoints = Array.isArray(clusters) ? clusters : null
+  const clustered = useMemo(() => (allPoints ? allPoints.filter(p => p.cluster >= 0) : null), [allPoints])
   const clusterCounts = {}
-  ;(Array.isArray(clusters) ? clusters : []).forEach(p => { clusterCounts[p.cluster] = (clusterCounts[p.cluster] || 0) + 1 })
+  ;(clustered || []).forEach(p => { clusterCounts[p.cluster] = (clusterCounts[p.cluster] || 0) + 1 })
 
   return (
     <div className="gap">
 
-      {/* ── Clustering K-Means en 3D : le premier graphique de la page ──── */}
+      {/* ── Thèmes des avis (embeddings, UMAP, HDBSCAN) en 3D : premier graphique ── */}
       <div className="card">
-        <div className="card-title">Clusters K-Means en 3D</div>
-        <div className="card-sub">
-          {clusters ? `${clusters.length} commentaires` : '…'} · glissez pour pivoter, molette pour zoomer, survolez un point pour lire l'avis,
-          cliquez un centre ou un cluster de la légende pour lire sa synthèse
-        </div>
+        <div className="card-title">Topic modeling 3D</div>
 
-        {!clusters
+        {!clustered
           ? <div className="spinner">Chargement…</div>
           : (
           <>
             <ClusterMap
-              points={clusters}
+              points={clustered}
               keywords={clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}}
               descriptions={clusterDesc && !Array.isArray(clusterDesc) ? clusterDesc : {}}
               selectedCluster={selectedCluster}
               onSelectCluster={setSelectedCluster}
             />
 
-            {clusters.length > 0 && (
+            {clustered.length > 0 && (
               <div className="legend">
                 {Object.entries(clusterCounts).sort((a, b) => Number(a[0]) - Number(b[0])).map(([c, cnt]) => (
                   <button
@@ -119,7 +119,7 @@ export default function AnalystDashboard() {
                     className={`legend-item ${selectedCluster === Number(c) ? 'active' : ''}`}
                     onClick={() => setSelectedCluster(selectedCluster === Number(c) ? null : Number(c))}
                   >
-                    <span className="legend-dot" style={{ background: SERIES[Number(c) % SERIES.length] }} />
+                    <span className="legend-dot" style={{ background: colorOf(c) }} />
                     {clusterName(clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}, c)} <span>{cnt} avis</span>
                   </button>
                 ))}
@@ -228,7 +228,7 @@ export default function AnalystDashboard() {
 
       <div className="card">
         <div className="card-title">Profils de haters potentiels</div>
-        <div className="card-sub">Au moins 2 avis et une note moyenne de 2,5 ou moins</div>
+        <div className="card-sub">Au moins 2 avis et une note moyenne prédite de 2,5 ou moins</div>
         {!haters
           ? <div className="spinner">Chargement…</div>
           : haters.length === 0
@@ -240,7 +240,7 @@ export default function AnalystDashboard() {
                 <tr>
                   <th>Reviewer ID</th>
                   <th>Nb d'avis</th>
-                  <th>Note moyenne</th>
+                  <th>Note moyenne prédite</th>
                   <th>Profil</th>
                 </tr>
               </thead>
@@ -250,13 +250,13 @@ export default function AnalystDashboard() {
                     <td className="mono">{h.reviewerID}</td>
                     <td>{h.review_count}</td>
                     <td>
-                      <span style={{ letterSpacing: 1 }}>{'★'.repeat(Math.max(1, Math.round(h.avg_overall)))}</span>
-                      <span style={{ color: C.texte2, marginLeft: 8 }}>{h.avg_overall}</span>
+                      <span style={{ letterSpacing: 1 }}>{'★'.repeat(Math.max(1, Math.round(h.avg_predict)))}</span>
+                      <span style={{ color: C.texte2, marginLeft: 8 }}>{h.avg_predict}</span>
                     </td>
                     <td>
-                      {h.avg_overall <= 1.5
+                      {h.avg_predict <= 1.5
                         ? <span className="badge lvl-3">Hater confirmé</span>
-                        : h.avg_overall <= 2.0
+                        : h.avg_predict <= 2.0
                           ? <span className="badge lvl-2">Critique sévère</span>
                           : <span className="badge lvl-1">Cohérent</span>}
                     </td>

@@ -5,7 +5,7 @@ Analyse de sentiment et clustering d'avis clients Amazon, avec un LLM local qui 
 Un clustering de texte présenté en nuage de points 2D est dur à interpréter : on voit des taches de couleur et une liste de mots-clés, et le reste est laissé au lecteur. Ce projet propose trois niveaux de lecture pour chaque groupe d'avis :
 
 1. **Une vue 3D interactive** des clusters (three.js, rendu allégé) : les avis d'un même cluster sont reliés en constellation, chaque cluster est titré par son mot dominant et la scène tourne lentement au repos ;
-2. **Un nuage de mots** par cluster, pondéré par TF-IDF ;
+2. **Un nuage de mots** par cluster : les mots plus fréquents dans le cluster que dans les autres ;
 3. **L'avis d'un LLM** (Gemma 4 via Ollama, en local) qui reçoit les chiffres du cluster et des exemples d'avis, puis rend une *synthèse* (de quoi parle le groupe, quel sentiment domine) et un *avis d'analyste* (groupe cohérent ou fourre-tout, ce que révèlent les chiffres, une action concrète).
 
 En parallèle, chaque avis est noté de 1 à 5 étoiles par un modèle BERT de sentiment, pour comparer **ce que disent les clients** à **la note qu'ils donnent**.
@@ -33,10 +33,10 @@ flowchart LR
     D2["kmeans_pipeline<br/>toutes les 10 min"]
   end
   R --> D1
-  D1 <-- "textes / notes 1 à 5" --> INF["Service d'inférence<br/>BERT ONNX"]
+  D1 <-- "textes / notes 1 à 5" --> INF["Service d'inférence<br/>BERT + embeddings ONNX, UMAP"]
   D1 -- "langue, ratio d'utilité,<br/>note prédite (BERT)" --> C[("ClickHouse<br/>reviews_cleaned")]
   C --> D2
-  D2 -- "TF-IDF + K-Means<br/>k choisi par silhouette" --> K[("ClickHouse<br/>mots-clés + analyses")]
+  D2 -- "embeddings + UMAP + HDBSCAN" --> K[("ClickHouse<br/>mots-clés + analyses")]
   D2 <-- "chiffres + exemples<br/>par cluster" --> L["LLM local<br/>Ollama · Gemma 4"]
   R & C & K --> API["FastAPI"]
   API --> F["React + Vite<br/>Data Analyst · Monitoring"]
@@ -47,7 +47,9 @@ flowchart LR
 | **ClickHouse** | Base colonnaire : avis bruts, avis enrichis, métriques du pipeline, résultats du clustering |
 | **Apache Airflow** | Orchestration des deux pipelines (LocalExecutor, métadonnées dans PostgreSQL) |
 | **BERT** (`nlptown/bert-base-multilingual-uncased-sentiment`) exporté en **ONNX** | Note de 1 à 5 étoiles prédite pour chaque avis, servie par un service FastAPI + onnxruntime |
-| **scikit-learn** | TF-IDF, K-Means, score de silhouette, projection 3D (TruncatedSVD sur la matrice TF-IDF du K-Means, calculée dans le DAG) |
+| **paraphrase-multilingual-MiniLM-L12-v2** exporté en **ONNX** | Embeddings multilingues des avis (vecteurs de sens, 384 dimensions), servis par le même service (`POST /embed`) |
+| **UMAP** (umap-learn) | Réduction de dimension : 5D pour le clustering, 3D pour la vue (`POST /umap`) |
+| **scikit-learn** | HDBSCAN (clustering par densité, nombre de clusters trouvé seul) et comptage des mots-clés |
 | **Ollama + Gemma 4** | Synthèse et avis sur chaque cluster, via l'API compatible OpenAI (Gemini en alternative) |
 | **FastAPI** | API de lecture pour les tableaux de bord |
 | **React, Recharts, three.js** | Tableaux de bord et vue 3D |
@@ -63,10 +65,12 @@ Toutes les 2 minutes, prend les 10 avis les plus anciens pas encore traités et 
 - écrit le résultat dans `reviews_cleaned` et le temps de chaque étape dans `pipeline_runs`.
 
 ### `kmeans_pipeline` — clustering et analyse par LLM
-Toutes les 10 minutes :
-- vectorise les avis en **TF-IDF** (1 000 termes, stop words anglais) ;
-- entraîne un **K-Means** pour k de 2 à 8 et garde le k au meilleur **score de silhouette** ;
-- extrait les mots les plus lourds de chaque centroïde ;
+Toutes les 10 minutes, la méthode embeddings + UMAP + HDBSCAN (celle de BERTopic), qui ne dépend ni de la langue ni du jeu de données :
+- calcule l'**embedding** de chaque nouvel avis (service d'inférence) et le garde dans `review_embeddings` : seuls les nouveaux avis sont encodés ;
+- réduit les embeddings à 5 dimensions avec **UMAP**, qui garde le voisinage local des avis ;
+- regroupe avec **HDBSCAN** : le nombre de clusters est trouvé seul, et les avis isolés restent hors cluster (bruit) au lieu d'être forcés dans un fourre-tout ;
+- extrait les **mots distinctifs** de chaque cluster : score p(mot | cluster) × log(p(mot | cluster) / p(mot | autres)). Un mot présent partout (« phone », « great ») a un score nul, sans liste de mots à maintenir ;
+- calcule une projection **UMAP 3D** pour la vue (`cluster_points`) ;
 - envoie au LLM, pour chaque cluster : taille, mots-clés (et ceux des autres clusters pour comparer), note moyenne donnée et prédite, part d'avis négatifs et positifs, 10 avis tirés au hasard. Le LLM répond par une synthèse et un avis d'analyste ;
 - met à jour le cluster de chaque avis.
 
@@ -134,7 +138,7 @@ Avec Gemma 4, l'appel envoie `reasoning_effort: "none"` : sans ce réglage, le m
 airflow/        image Airflow + DAG (reviews_pipeline, kmeans_pipeline)
 api/            API FastAPI
 frontend/       React + Vite (tableaux de bord, vue 3D)
-inference/      service d'inférence ONNX (BERT exporté au build, note 1 à 5)
+inference/      service d'inférence ONNX (note BERT, embeddings, UMAP ; modèles exportés au build)
 init/           création des tables ClickHouse
 scripts/        chargement des données, tests du LLM
 data_source/    notebook d'exploration (données non versionnées)

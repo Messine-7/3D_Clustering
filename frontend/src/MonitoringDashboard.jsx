@@ -42,10 +42,14 @@ function KmeansTooltip({ active, payload, label }) {
   const r = payload[0].payload
   return (
     <div style={TOOLTIP_BOX}>
-      <p style={{ color: C.texte2, marginBottom: 6 }}>{label} · {r.n_reviews} avis, k = {r.n_clusters}</p>
+      <p style={{ color: C.texte2, marginBottom: 6 }}>
+        {label} · {r.n_reviews} avis, {r.n_clusters} clusters
+        {r.method === 'umap_hdbscan' && `, ${r.n_noise} en bruit (${Math.round(r.n_noise / r.n_reviews * 100)} %)`}
+      </p>
       <Row color={C.acier} label={`LLM${r.llm_model ? ` ${r.llm_model}` : ''}`}
            value={r.t_llm_ms > 0 ? `${r.t_llm_s} s (${(r.t_llm_s / r.n_clusters).toFixed(0)} s / cluster)` : 'non appelé'} />
-      <Row color={SERIES[1]} label="K-Means" value={`${r.t_kmeans_s} s`} />
+      <Row color={SERIES[1]} label={r.method === 'umap_hdbscan' ? 'UMAP + HDBSCAN' : 'K-Means'} value={`${r.t_kmeans_s} s`} />
+      {r.t_embed_ms > 0 && <Row color={SERIES[2]} label="Embeddings" value={`${r.t_embed_s} s`} />}
       <p style={{ marginTop: 6, paddingTop: 6, borderTop: `1px solid ${C.creux}`, fontWeight: 700 }}>
         Total : {(r.t_total_ms / 1000).toFixed(1)} s
       </p>
@@ -97,11 +101,12 @@ export default function MonitoringDashboard() {
        metricsDisplay.reduce((s, r) => s + r.batch_size, 0)).toFixed(0)
     : null
 
-  // Runs K-Means : temps convertis en secondes (le LLM se compte en minutes)
+  // Runs de clustering : temps convertis en secondes (le LLM se compte en minutes)
   const kmeansDisplay = (kmeansMetrics || []).map(r => ({
     ...r,
     t_kmeans_s: +(r.t_kmeans_ms / 1000).toFixed(1),
     t_llm_s:    +(r.t_llm_ms / 1000).toFixed(1),
+    t_embed_s:  +((r.t_embed_ms || 0) / 1000).toFixed(1),
   }))
   const llmRuns = kmeansDisplay.filter(r => r.t_llm_ms > 0)
   const avgLlmS = llmRuns.length
@@ -173,7 +178,7 @@ export default function MonitoringDashboard() {
 
         <div className="card">
           <div className="card-title">Prédictions justes</div>
-          <div className="card-sub">Note prédite égale à la note donnée</div>
+          <div className="card-sub">Note prédite à 1 étoile près de la note donnée</div>
           {!predStats
             ? <div className="spinner">Chargement…</div>
             : donutTotal === 0
@@ -270,7 +275,7 @@ export default function MonitoringDashboard() {
 
           <div>
             <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
-              kmeans_pipeline <span style={{ color: C.texte2, fontWeight: 400 }}>· K-Means puis synthèse LLM des clusters (s)</span>
+              kmeans_pipeline <span style={{ color: C.texte2, fontWeight: 400 }}>· embeddings, UMAP + HDBSCAN, puis synthèse LLM des clusters (s)</span>
             </div>
             {!kmeansMetrics
               ? <div className="spinner">Chargement…</div>
@@ -284,7 +289,8 @@ export default function MonitoringDashboard() {
                   <YAxis {...AXIS} width={48} unit=" s" />
                   <Tooltip content={<KmeansTooltip />} cursor={TT.cursor} />
                   <Legend {...LEGEND} />
-                  <Bar dataKey="t_kmeans_s" name="K-Means" stackId="k" fill={SERIES[1]} stroke={C.scene} strokeWidth={1} />
+                  <Bar dataKey="t_embed_s"  name="Embeddings" stackId="k" fill={SERIES[2]} stroke={C.scene} strokeWidth={1} />
+                  <Bar dataKey="t_kmeans_s" name="Clustering" stackId="k" fill={SERIES[1]} stroke={C.scene} strokeWidth={1} />
                   <Bar dataKey="t_llm_s"    name="LLM"     stackId="k" fill={C.acier} stroke={C.scene} strokeWidth={1} radius={[4, 4, 0, 0]} />
                 </BarChart>
               </ResponsiveContainer>

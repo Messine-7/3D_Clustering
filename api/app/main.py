@@ -154,10 +154,10 @@ def top_products(limit: int = Query(10, ge=1, le=50)):
     rows = client.execute(
         """
         SELECT asin,
-               round(avg(overall), 2)         AS avg_rating,
-               count()                         AS cnt,
-               round(avg(overall_predict), 2)  AS avg_predict
+               round(avg(overall_predict), 2)  AS avg_rating,
+               count()                         AS cnt
         FROM reviews_cleaned
+        WHERE overall_predict > 0
         GROUP BY asin HAVING cnt >= 2
         ORDER BY avg_rating DESC, cnt DESC
         LIMIT %(limit)s
@@ -165,7 +165,7 @@ def top_products(limit: int = Query(10, ge=1, le=50)):
         {"limit": limit},
     )
     return [
-        {"asin": r[0], "avg_rating": r[1], "review_count": r[2], "avg_predict": r[3]}
+        {"asin": r[0], "avg_rating": r[1], "review_count": r[2]}
         for r in rows
     ]
 
@@ -176,9 +176,10 @@ def worst_products(limit: int = Query(10, ge=1, le=50)):
     rows = client.execute(
         """
         SELECT asin,
-               round(avg(overall), 2) AS avg_rating,
-               count()                AS cnt
+               round(avg(overall_predict), 2) AS avg_rating,
+               count()                        AS cnt
         FROM reviews_cleaned
+        WHERE overall_predict > 0
         GROUP BY asin HAVING cnt >= 2
         ORDER BY avg_rating ASC, cnt DESC
         LIMIT %(limit)s
@@ -197,20 +198,19 @@ def hater_profiles(
     rows = client.execute(
         """
         SELECT reviewerID,
-               count()                                        AS cnt,
-               round(avg(overall), 2)                        AS avg_overall,
-               round(avg(overall_predict), 2)                AS avg_predict,
-               round(avg(overall_predict) - avg(overall), 2) AS gap
+               count()                        AS cnt,
+               round(avg(overall_predict), 2) AS avg_predict
         FROM reviews_cleaned
+        WHERE overall_predict > 0
         GROUP BY reviewerID
-        HAVING cnt >= %(min_reviews)s AND avg_overall <= %(max_avg)s
-        ORDER BY avg_overall ASC
+        HAVING cnt >= %(min_reviews)s AND avg_predict <= %(max_avg)s
+        ORDER BY avg_predict ASC
         LIMIT 25
         """,
         {"min_reviews": min_reviews, "max_avg": max_avg},
     )
     return [
-        {"reviewerID": r[0], "review_count": r[1], "avg_overall": r[2], "avg_predict": r[3], "gap": r[4]}
+        {"reviewerID": r[0], "review_count": r[1], "avg_predict": r[2]}
         for r in rows
     ]
 
@@ -248,13 +248,15 @@ def pipeline_metrics(limit: int = Query(50, ge=1, le=200)):
 
 @app.get("/analytics/kmeans-metrics")
 def kmeans_metrics(limit: int = Query(50, ge=1, le=200)):
-    """Temps de chaque run du DAG kmeans_pipeline : K-Means (TF-IDF + silhouette) et LLM."""
+    """Temps de chaque run du DAG kmeans_pipeline : embeddings, clustering
+    (UMAP + HDBSCAN, ou K-Means pour les anciens runs) et LLM."""
     client = get_client()
     try:
         rows = client.execute(
             """
             SELECT * FROM (
-                SELECT run_at, n_reviews, n_clusters, llm_model, t_kmeans_ms, t_llm_ms, t_total_ms
+                SELECT run_at, n_reviews, n_clusters, llm_model, t_kmeans_ms, t_llm_ms, t_total_ms,
+                       t_embed_ms, n_noise, method
                 FROM kmeans_runs
                 ORDER BY run_at DESC
                 LIMIT %(limit)s
@@ -273,6 +275,9 @@ def kmeans_metrics(limit: int = Query(50, ge=1, le=200)):
             "t_kmeans_ms": r[4],
             "t_llm_ms":    r[5],
             "t_total_ms":  r[6],
+            "t_embed_ms":  r[7],
+            "n_noise":     r[8],
+            "method":      r[9],
         }
         for r in rows
     ]
@@ -301,10 +306,10 @@ def language_distribution(limit: int = Query(3, ge=1, le=10)):
 @app.get("/analytics/distribution")
 def sentiment_distribution(asin: Optional[str] = None):
     client = get_client()
-    where = "WHERE asin = %(asin)s" if asin else ""
+    where = "WHERE overall_predict > 0" + (" AND asin = %(asin)s" if asin else "")
     params = {"asin": asin} if asin else {}
     rows = client.execute(
-        f"SELECT toInt8(overall) AS star, count() AS cnt FROM reviews_cleaned {where} GROUP BY star ORDER BY star ASC",
+        f"SELECT toInt8(overall_predict) AS star, count() AS cnt FROM reviews_cleaned {where} GROUP BY star ORDER BY star ASC",
         params,
     )
     return [{"star": r[0], "count": r[1]} for r in rows]
@@ -330,8 +335,10 @@ def prediction_stats():
     client = get_client()
     rows = client.execute("""
         SELECT
-            countIf(toInt8(overall) = toInt8(overall_predict)) AS correct,
-            countIf(toInt8(overall) != toInt8(overall_predict)) AS wrong,
+            -- Juste à 1 étoile près : confondre 4 et 5 étoiles est une petite erreur,
+            -- confondre 1 et 5 en est une grosse (la RMSE mesure la taille des écarts)
+            countIf(abs(toInt8(overall) - toInt8(overall_predict)) <= 1) AS correct,
+            countIf(abs(toInt8(overall) - toInt8(overall_predict)) > 1) AS wrong,
             round(sqrt(avg(pow(overall - overall_predict, 2))), 3) AS rmse
         FROM reviews_cleaned
         WHERE overall_predict > 0
@@ -382,12 +389,12 @@ def cluster_keywords():
 
 @app.get("/datascience/clusters")
 def cluster_viz():
-    # Coordonnées 3D calculées par le DAG kmeans_pipeline, sur la même matrice
-    # TF-IDF que le K-Means (table cluster_points, réécrite à chaque run)
+    # Coordonnées 3D calculées par le DAG kmeans_pipeline (UMAP des embeddings,
+    # table cluster_points réécrite à chaque run). Onglet Analyse : note prédite seulement.
     client = get_client()
     try:
         rows = client.execute(
-            "SELECT x, y, z, cluster, overall, overall_predict, asin, text FROM cluster_points"
+            "SELECT x, y, z, cluster, overall_predict, asin, text FROM cluster_points"
         )
     except Exception:
         return []  # table pas encore créée : le DAG n'a pas tourné
@@ -395,10 +402,9 @@ def cluster_viz():
         {
             "x": float(r[0]), "y": float(r[1]), "z": float(r[2]),
             "cluster": int(r[3]),
-            "overall": float(r[4]),
-            "overall_predict": int(r[5]),
-            "asin": r[6],
-            "text": r[7],
+            "overall_predict": int(r[4]),
+            "asin": r[5],
+            "text": r[6],
         }
         for r in rows
     ]

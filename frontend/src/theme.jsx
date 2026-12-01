@@ -15,6 +15,25 @@ export const C = {
 // (validé : ΔE ≥ 15 entre voisins, y compris en daltonisme). Ordre fixe, jamais cyclé.
 export const SERIES = ['#4F6D8C', '#2B2B2D', '#9A9796', '#5F5D5C', '#7C93AC', '#C4C1BF', '#344B63', '#B0ADAB']
 
+// Clusters : deux familles de teintes, l'acier et le violet #7E22CE, chacune
+// déclinée en clair et en foncé, alternées avec des neutres. Deux clusters voisins
+// dans l'ordre n'ont jamais la même couleur. 12 teintes : HDBSCAN choisit seul le
+// nombre de clusters. Réservé à la vue des clusters.
+export const CLUSTER_SERIES = [
+  '#4F6D8C', // acier
+  '#7E22CE', // violet
+  '#2B2B2D', // encre
+  '#C7B6DE', // violet clair, pastel
+  '#7C93AC', // acier clair
+  '#581C87', // violet foncé
+  '#9A9796', // gris
+  '#9D84C2', // violet moyen, adouci
+  '#344B63', // acier foncé
+  '#5F5D5C', // gris foncé
+  '#A9BCCE', // acier pastel
+  '#3B1466', // violet profond
+]
+
 // Rampe séquentielle (une teinte, du clair au foncé) pour les données ordinales (1★ → 5★)
 export const STEEL_RAMP = ['#C9D3DD', '#A3B5C7', '#7C93AC', '#4F6D8C', '#344B63']
 
