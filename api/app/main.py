@@ -221,10 +221,12 @@ def pipeline_metrics(limit: int = Query(50, ge=1, le=200)):
     try:
         rows = client.execute(
             """
-            SELECT run_at, batch_size, t_fetch_ms, t_lang_ms, t_bert_ms, t_insert_ms, t_total_ms
-            FROM pipeline_runs
-            ORDER BY run_at ASC
-            LIMIT %(limit)s
+            SELECT * FROM (
+                SELECT run_at, batch_size, t_fetch_ms, t_lang_ms, t_bert_ms, t_insert_ms, t_total_ms
+                FROM pipeline_runs
+                ORDER BY run_at DESC
+                LIMIT %(limit)s
+            ) ORDER BY run_at ASC
             """,
             {"limit": limit},
         )
@@ -238,6 +240,38 @@ def pipeline_metrics(limit: int = Query(50, ge=1, le=200)):
             "t_lang_ms":   r[3],
             "t_bert_ms":   r[4],
             "t_insert_ms": r[5],
+            "t_total_ms":  r[6],
+        }
+        for r in rows
+    ]
+
+
+@app.get("/analytics/kmeans-metrics")
+def kmeans_metrics(limit: int = Query(50, ge=1, le=200)):
+    """Temps de chaque run du DAG kmeans_pipeline : K-Means (TF-IDF + silhouette) et LLM."""
+    client = get_client()
+    try:
+        rows = client.execute(
+            """
+            SELECT * FROM (
+                SELECT run_at, n_reviews, n_clusters, llm_model, t_kmeans_ms, t_llm_ms, t_total_ms
+                FROM kmeans_runs
+                ORDER BY run_at DESC
+                LIMIT %(limit)s
+            ) ORDER BY run_at ASC
+            """,
+            {"limit": limit},
+        )
+    except Exception:
+        return []
+    return [
+        {
+            "run_at":      str(r[0])[:16],
+            "n_reviews":   r[1],
+            "n_clusters":  r[2],
+            "llm_model":   r[3],
+            "t_kmeans_ms": r[4],
+            "t_llm_ms":    r[5],
             "t_total_ms":  r[6],
         }
         for r in rows
@@ -348,39 +382,23 @@ def cluster_keywords():
 
 @app.get("/datascience/clusters")
 def cluster_viz():
-    from sklearn.feature_extraction.text import TfidfVectorizer
-    from sklearn.decomposition import TruncatedSVD
-    import numpy as np
-
+    # Coordonnées 3D calculées par le DAG kmeans_pipeline, sur la même matrice
+    # TF-IDF que le K-Means (table cluster_points, réécrite à chaque run)
     client = get_client()
-    rows = client.execute(
-        """
-        SELECT reviewerID, asin, reviewText, overall, overall_predict, cat_neighborh
-        FROM reviews_cleaned
-        WHERE cat_neighborh >= 0 AND reviewText != ''
-        """
-    )
-    if len(rows) < 3:
-        return []
-
-    texts = [r[2] for r in rows]
-    X = TfidfVectorizer(max_features=500, stop_words="english", min_df=1).fit_transform(texts)
-
-    n = min(3, X.shape[1], X.shape[0] - 1)
-    coords = TruncatedSVD(n_components=n, random_state=42).fit_transform(X)
-    if n < 3:
-        coords = np.hstack([coords, np.zeros((coords.shape[0], 3 - n))])
-
+    try:
+        rows = client.execute(
+            "SELECT x, y, z, cluster, overall, overall_predict, asin, text FROM cluster_points"
+        )
+    except Exception:
+        return []  # table pas encore créée : le DAG n'a pas tourné
     return [
         {
-            "x": float(coords[i][0]),
-            "y": float(coords[i][1]),
-            "z": float(coords[i][2]),
-            "cluster": int(rows[i][5]),
-            "overall": float(rows[i][3]),
-            "overall_predict": int(rows[i][4]),
-            "asin": rows[i][1],
-            "text": rows[i][2][:80] + ("..." if len(rows[i][2]) > 80 else ""),
+            "x": float(r[0]), "y": float(r[1]), "z": float(r[2]),
+            "cluster": int(r[3]),
+            "overall": float(r[4]),
+            "overall_predict": int(r[5]),
+            "asin": r[6],
+            "text": r[7],
         }
-        for i in range(len(rows))
+        for r in rows
     ]

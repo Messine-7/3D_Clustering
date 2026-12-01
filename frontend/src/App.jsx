@@ -1,30 +1,37 @@
 import { useState } from 'react'
 import AnalystDashboard from './AnalystDashboard'
-import ScienceDashboard from './ScienceDashboard'
+import MonitoringDashboard from './MonitoringDashboard'
+
+const TABS = [
+  { id: 'analyst', label: 'Data Analyst' },
+  { id: 'monitoring', label: 'Monitoring' },
+]
 
 export default function App() {
   const [tab, setTab] = useState('analyst')
   return (
     <div className="app">
       <header>
-        <h1>Amazon Reviews Analytics</h1>
-        <div className="tabs">
-          <button
-            className={`tab-btn ${tab === 'analyst' ? 'active-analyst' : ''}`}
-            onClick={() => setTab('analyst')}
-          >
-            Data Analyst
-          </button>
-          <button
-            className={`tab-btn ${tab === 'science' ? 'active-science' : ''}`}
-            onClick={() => setTab('science')}
-          >
-            Data Science
-          </button>
+        <div className="brand">
+          <h1>Amazon Reviews Analytics</h1>
+          <p>Avis clients · téléphones et accessoires · BERT, K-Means et LLM</p>
         </div>
+        <nav className="tabs" role="tablist">
+          {TABS.map(t => (
+            <button
+              key={t.id}
+              role="tab"
+              aria-selected={tab === t.id}
+              className={`tab-btn ${tab === t.id ? 'active' : ''}`}
+              onClick={() => setTab(t.id)}
+            >
+              {t.label}
+            </button>
+          ))}
+        </nav>
       </header>
       <main>
-        {tab === 'analyst' ? <AnalystDashboard /> : <ScienceDashboard />}
+        {tab === 'analyst' ? <AnalystDashboard /> : <MonitoringDashboard />}
       </main>
     </div>
   )

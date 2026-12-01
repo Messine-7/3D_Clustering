@@ -2,8 +2,9 @@
 DAG: kmeans_pipeline
 Toutes les 10 min, sélectionne k optimal par score de silhouette (k=2..8),
 entraîne un K-Means, stocke les top mots par cluster dans cluster_keywords,
-fait synthétiser et juger chaque cluster par un LLM (cluster_descriptions)
-et met à jour cat_neighborh dans reviews_cleaned.
+projette les avis en 3D (TruncatedSVD sur la même matrice TF-IDF que le K-Means,
+table cluster_points), fait synthétiser et juger chaque cluster par un LLM
+(cluster_descriptions) et met à jour cat_neighborh dans reviews_cleaned.
 """
 
 from airflow import DAG
@@ -16,20 +17,37 @@ CH_CONN = dict(host="clickhouse", port=9000, database="amazon", user="default", 
 
 MAX_TFIDF_FEATURES = 1000
 K_MIN, K_MAX = 2, 8
-TOP_WORDS = 8
+TOP_WORDS = 25           # mots stockés pour le nuage de mots
+PROMPT_WORDS = 10        # mots transmis au LLM
 
 
 def run_kmeans(**_context):
     import os
     import random
+    import time
     import numpy as np
     from clickhouse_driver import Client
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.cluster import KMeans
+    from sklearn.decomposition import TruncatedSVD
     from sklearn.metrics import silhouette_score
     from collections import defaultdict
 
     client = Client(**CH_CONN)
+    t_start = time.perf_counter()
+
+    # Temps d'exécution de chaque run (K-Means et LLM), affichés dans le dashboard
+    client.execute("""
+        CREATE TABLE IF NOT EXISTS kmeans_runs (
+            run_at      DateTime,
+            n_reviews   UInt32,
+            n_clusters  UInt8,
+            llm_model   String,
+            t_kmeans_ms UInt32,
+            t_llm_ms    UInt32,
+            t_total_ms  UInt32
+        ) ENGINE = MergeTree() ORDER BY run_at
+    """)
 
     client.execute("""
         CREATE TABLE IF NOT EXISTS cluster_keywords (
@@ -94,6 +112,43 @@ def run_kmeans(**_context):
         )
     print(f"{len(keyword_rows)} mots-clés stockés pour {best_k} clusters.")
 
+    # ── Coordonnées 3D pour le dashboard ──────────────────────────────────
+    # Projection de la matrice TF-IDF utilisée par le K-Means sur ses 3 axes
+    # principaux : la vue 3D montre l'espace même dans lequel les clusters ont été formés.
+    client.execute("""
+        CREATE TABLE IF NOT EXISTS cluster_points (
+            reviewerID      String,
+            asin            String,
+            unixReviewTime  DateTime,
+            cluster         UInt8,
+            x               Float32,
+            y               Float32,
+            z               Float32,
+            overall         Float32,
+            overall_predict UInt8,
+            text            String
+        ) ENGINE = MergeTree() ORDER BY (cluster, asin)
+    """)
+    n_comp = min(3, X.shape[1] - 1, X.shape[0] - 1)
+    coords = TruncatedSVD(n_components=n_comp, random_state=42).fit_transform(X)
+    if n_comp < 3:
+        coords = np.hstack([coords, np.zeros((coords.shape[0], 3 - n_comp))])
+    point_rows = [
+        (r[0], r[1], r[5], int(labels[i]),
+         float(coords[i][0]), float(coords[i][1]), float(coords[i][2]),
+         float(r[3]), int(r[4]), r[2][:80] + ("..." if len(r[2]) > 80 else ""))
+        for i, r in enumerate(rows) if r[2]
+    ]
+    client.execute("TRUNCATE TABLE cluster_points")
+    client.execute(
+        "INSERT INTO cluster_points (reviewerID, asin, unixReviewTime, cluster, x, y, z, "
+        "overall, overall_predict, text) VALUES", point_rows
+    )
+    print(f"{len(point_rows)} points 3D stockés.")
+    t_kmeans_ms = int((time.perf_counter() - t_start) * 1000)
+    t_llm_ms = 0
+    llm_used = ""
+
     # ── Descriptions IA par cluster (LLM local via Ollama, par défaut Gemma 4) ──
     # Serveur Ollama (local ou distant, LLM_BASE_URL dans .env),
     # appelé par son interface compatible OpenAI. Pour revenir à Gemini : décommenter
@@ -111,6 +166,8 @@ def run_kmeans(**_context):
     llm_base_url = os.environ.get("LLM_BASE_URL", "").strip().rstrip("/")  # [Gemma]
     llm_model = os.environ.get("LLM_MODEL", "gemma4:12b").strip()          # [Gemma]
     if llm_base_url:                                                       # [Gemma]
+        t_llm_start = time.perf_counter()
+        llm_used = llm_model
         try:
             # [Gemini] from google import genai
             # [Gemini] gemini_client = genai.Client(api_key=api_key)
@@ -135,7 +192,8 @@ def run_kmeans(**_context):
 
             keywords_by_cluster = defaultdict(list)
             for kcid, word, _score in keyword_rows:
-                keywords_by_cluster[kcid].append(word)
+                if len(keywords_by_cluster[kcid]) < PROMPT_WORDS:
+                    keywords_by_cluster[kcid].append(word)
 
             description_rows = []
             for cid in range(best_k):
@@ -145,8 +203,6 @@ def run_kmeans(**_context):
                 size = len(members)
                 share = size / len(rows) * 100
                 avg_real = sum(r[3] for r in members) / size
-                predicted = [r[4] for r in members if r[4] > 0]
-                avg_pred = sum(predicted) / len(predicted) if predicted else None
                 pct_low = sum(1 for r in members if r[3] <= 2) / size * 100
                 pct_high = sum(1 for r in members if r[3] >= 4) / size * 100
 
@@ -158,7 +214,6 @@ def run_kmeans(**_context):
 
                 sample = random.sample(members, min(10, size))
                 formatted = "\n".join(f'- [{int(r[3])}★] "{r[2][:300]}"' for r in sample)
-                pred_txt = f"{avg_pred:.2f}/5" if avg_pred is not None else "non disponible"
 
                 prompt = (
                     "Tu es analyste data. Un K-Means sur TF-IDF a regroupé des avis Amazon "
@@ -167,15 +222,17 @@ def run_kmeans(**_context):
                     f"Mots-clés TF-IDF : {own_keywords}\n"
                     f"Note moyenne donnée par les clients : {avg_real:.2f}/5 "
                     f"({pct_low:.0f} % de 1-2★, {pct_high:.0f} % de 4-5★)\n"
-                    f"Note moyenne prédite par le modèle de sentiment BERT : {pred_txt}\n\n"
+                    "\n"
                     f"Mots-clés des autres clusters, pour comparer :\n{other_keywords}\n\n"
                     f"{len(sample)} avis tirés au hasard (note donnée entre crochets) :\n{formatted}\n\n"
                     "Réponds en français, en texte brut sans markdown, en deux paragraphes "
-                    "de 2 phrases maximum chacun, 90 mots au total au plus :\n"
-                    "Synthèse : de quoi parle ce groupe et quel est son sentiment dominant.\n"
-                    "Avis : ton jugement d'analyste. Le groupe est-il cohérent et distinct des autres, "
-                    "ou fourre-tout ? Ce que les chiffres révèlent (par exemple un écart entre note "
-                    "donnée et note prédite). Une action concrète pour la marque ou le vendeur. "
+                    "de 2 à 3 phrases chacun, 110 mots au total au plus. Commence le premier "
+                    "paragraphe par « Synthèse : » et le second par « Avis : ».\n"
+                    "Synthèse : de quoi parle ce groupe (produits, usages, thèmes récurrents).\n"
+                    "Avis : le sentiment analysé (ce qui plaît, ce qui déçoit, l'intensité des "
+                    "émotions exprimées), puis une ou deux pistes d'amélioration concrètes pour "
+                    "la marque ou le vendeur, tirées des irritants cités dans les avis.\n"
+                    "Ne parle pas de modèle de prédiction ni de note prédite. "
                     "Appuie-toi sur les chiffres et les avis fournis, n'invente rien."
                 )
                 try:
@@ -199,6 +256,8 @@ def run_kmeans(**_context):
                 )
         except Exception as e:
             print(f"LLM indisponible : {e}")
+        t_llm_ms = int((time.perf_counter() - t_llm_start) * 1000)
+        print(f"LLM : {t_llm_ms / 1000:.1f} s pour {best_k} clusters.")
     else:
         # [Gemini] print("GOOGLE_AI non défini, descriptions IA ignorées.")
         print("LLM_BASE_URL non défini, descriptions IA ignorées.")  # [Gemma]
@@ -218,6 +277,19 @@ def run_kmeans(**_context):
         )
         print(f"Cluster {cid} → {len(members)} reviews mis à jour.")
 
+    from datetime import timezone
+    client.execute(
+        "INSERT INTO kmeans_runs (run_at, n_reviews, n_clusters, llm_model, t_kmeans_ms, t_llm_ms, t_total_ms) VALUES",
+        [{
+            "run_at":      datetime.now(timezone.utc).replace(tzinfo=None),
+            "n_reviews":   len(rows),
+            "n_clusters":  best_k,
+            "llm_model":   llm_used,
+            "t_kmeans_ms": t_kmeans_ms,
+            "t_llm_ms":    t_llm_ms,
+            "t_total_ms":  int((time.perf_counter() - t_start) * 1000),
+        }],
+    )
     print(f"K-Means terminé : {len(rows)} reviews en {best_k} clusters.")
 
 
@@ -234,5 +306,5 @@ with DAG(
     PythonOperator(
         task_id="run_kmeans",
         python_callable=run_kmeans,
-        execution_timeout=timedelta(minutes=15),
+        execution_timeout=timedelta(minutes=30),  # LLM : ~1 min 30 par cluster
     )

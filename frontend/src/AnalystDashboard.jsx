@@ -1,21 +1,10 @@
 import { useState, useEffect } from 'react'
 import {
-  ComposedChart, Line, Bar, BarChart, PieChart, Pie, Cell,
+  LineChart, Line, Bar, BarChart, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts'
-
-const STAR_COLORS = [
-  'hsl(5, 75%, 55%)',    // 1★ rouge
-  'hsl(25, 75%, 55%)',   // 2★ orange
-  'hsl(48, 70%, 55%)',   // 3★ jaune
-  'hsl(210, 70%, 55%)',  // 4★ bleu
-  'hsl(246, 70%, 55%)',  // 5★ violet
-]
-const LANG_COLORS = ['hsl(210, 70%, 55%)', 'hsl(246, 70%, 55%)', 'hsl(5, 75%, 55%)']
-const TT = {
-  contentStyle: { background: '#111827', border: '1px solid #1f2d40', borderRadius: '8px', fontSize: '0.8rem' },
-  itemStyle: { color: '#cbd5e1' },
-}
+import ClusterMap, { clusterName } from './ClusterMap'
+import { C, SERIES, STEEL_RAMP, GRID, AXIS, TT } from './theme'
 
 const REFRESH_MS = 30_000
 
@@ -31,6 +20,52 @@ function useFetch(url) {
   return data
 }
 
+function ProductBars({ data, color }) {
+  return (
+    <ResponsiveContainer width="100%" height={260}>
+      <BarChart data={data} layout="vertical" margin={{ left: 0, right: 12 }} barCategoryGap={4}>
+        <CartesianGrid {...GRID} vertical horizontal={false} />
+        <XAxis type="number" domain={[0, 5]} {...AXIS} />
+        <YAxis type="category" dataKey="asin" {...AXIS} tick={{ ...AXIS.tick, fontSize: 11 }} width={92} />
+        <Tooltip {...TT} formatter={v => [`${v} / 5`, 'Note moyenne']} />
+        <Bar dataKey="avg_rating" name="Note moyenne" fill={color} radius={[0, 4, 4, 0]} maxBarSize={14} />
+      </BarChart>
+    </ResponsiveContainer>
+  )
+}
+
+function Donut({ data, dataKey, nameKey, colors, height = 200, tooltip }) {
+  return (
+    <ResponsiveContainer width="100%" height={height}>
+      <PieChart>
+        <Pie
+          data={data} dataKey={dataKey} nameKey={nameKey}
+          cx="50%" cy="50%" innerRadius="58%" outerRadius="88%"
+          stroke={C.scene} strokeWidth={2} paddingAngle={1}
+        >
+          {data.map((_, i) => <Cell key={i} fill={colors[i % colors.length]} />)}
+        </Pie>
+        <Tooltip {...TT} formatter={tooltip} />
+      </PieChart>
+    </ResponsiveContainer>
+  )
+}
+
+function LegendList({ items }) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 16 }}>
+      {items.map((d, i) => (
+        <div key={i} style={{ display: 'flex', alignItems: 'center', gap: 10, fontSize: 14 }}>
+          <span className="legend-dot" style={{ background: d.color }} />
+          <span style={{ color: C.texte2, minWidth: 36 }}>{d.label}</span>
+          <strong style={{ fontWeight: 700 }}>{d.value}</strong>
+          {d.extra && <span style={{ color: C.texte2, fontSize: 13 }}>{d.extra}</span>}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 export default function AnalystDashboard() {
   const [asin, setAsin] = useState('')
 
@@ -40,19 +75,68 @@ export default function AnalystDashboard() {
   const curve         = useFetch(asin ? `/analytics/sentiment-curve?asin=${encodeURIComponent(asin)}` : '/analytics/sentiment-curve')
   const distribution  = useFetch(asin ? `/analytics/distribution?asin=${encodeURIComponent(asin)}` : '/analytics/distribution')
   const langDist      = useFetch('/analytics/language-distribution?limit=3')
+  const clusters      = useFetch('/datascience/clusters')
+  const clusterKw     = useFetch('/datascience/cluster-keywords')
+  const clusterDesc   = useFetch('/datascience/cluster-descriptions')
+  const [selectedCluster, setSelectedCluster] = useState(null)
 
   const asinList = topProducts ? topProducts.slice(0, 30).map(p => p.asin) : []
   const top10    = topProducts ? topProducts.slice(0, 10) : []
   const worst10  = worstProducts ?? []
+  const distTotal = (distribution || []).reduce((s, d) => s + d.count, 0)
+
+  const clusterCounts = {}
+  ;(Array.isArray(clusters) ? clusters : []).forEach(p => { clusterCounts[p.cluster] = (clusterCounts[p.cluster] || 0) + 1 })
 
   return (
     <div className="gap">
 
-      {/* ── Analyse de sentiment + volume de commentaires ─────────────────── */}
-      <div className="card full">
+      {/* ── Clustering K-Means en 3D : le premier graphique de la page ──── */}
+      <div className="card">
+        <div className="card-title">Clusters K-Means en 3D</div>
+        <div className="card-sub">
+          {clusters ? `${clusters.length} commentaires` : '…'} · glissez pour pivoter, molette pour zoomer, survolez un point pour lire l'avis,
+          cliquez un centre ou un cluster de la légende pour lire sa synthèse
+        </div>
+
+        {!clusters
+          ? <div className="spinner">Chargement…</div>
+          : (
+          <>
+            <ClusterMap
+              points={clusters}
+              keywords={clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}}
+              descriptions={clusterDesc && !Array.isArray(clusterDesc) ? clusterDesc : {}}
+              selectedCluster={selectedCluster}
+              onSelectCluster={setSelectedCluster}
+            />
+
+            {clusters.length > 0 && (
+              <div className="legend">
+                {Object.entries(clusterCounts).sort((a, b) => Number(a[0]) - Number(b[0])).map(([c, cnt]) => (
+                  <button
+                    key={c}
+                    className={`legend-item ${selectedCluster === Number(c) ? 'active' : ''}`}
+                    onClick={() => setSelectedCluster(selectedCluster === Number(c) ? null : Number(c))}
+                  >
+                    <span className="legend-dot" style={{ background: SERIES[Number(c) % SERIES.length] }} />
+                    {clusterName(clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}, c)} <span>{cnt} avis</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+
+      {/* ── Sentiment et volume : deux graphiques alignés, une échelle chacun ── */}
+      <div className="card">
         <div className="filter-row">
-          <span className="card-title">Analyse de sentiment dans le temps</span>
-          <select value={asin} onChange={e => setAsin(e.target.value)}>
+          <div>
+            <div className="card-title">Sentiment dans le temps</div>
+            <div className="card-sub">Note moyenne prédite par BERT, puis volume de commentaires sur la même période</div>
+          </div>
+          <select value={asin} onChange={e => setAsin(e.target.value)} aria-label="Produit">
             <option value="">Tous les produits</option>
             {asinList.map(a => <option key={a} value={a}>{a}</option>)}
           </select>
@@ -60,129 +144,91 @@ export default function AnalystDashboard() {
         {!curve
           ? <div className="spinner">Chargement…</div>
           : curve.length === 0
-            ? <div className="empty">Aucune donnée — lancez d'abord le DAG reviews_pipeline</div>
+            ? <div className="empty">Aucune donnée : lancez d'abord le DAG reviews_pipeline</div>
             : (
-          <ResponsiveContainer width="100%" height={250}>
-            <ComposedChart data={curve} margin={{ top: 4, right: 48, bottom: 0, left: 0 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1f2d40" />
-              <XAxis dataKey="date" stroke="#334155" tick={{ fontSize: 11, fill: '#64748b' }} />
-              <YAxis yAxisId="left" stroke="#334155" tick={{ fontSize: 11, fill: '#64748b' }}
-                     tickFormatter={v => v.toLocaleString()} />
-              <YAxis yAxisId="right" orientation="right" domain={[1, 5]}
-                     stroke="#334155" tick={{ fontSize: 11, fill: '#64748b' }} />
-              <Tooltip {...TT} />
-              <Legend wrapperStyle={{ fontSize: '0.75rem' }} />
-              <Bar yAxisId="left" dataKey="count" name="Nb commentaires"
-                   fill="#1e3a5f" opacity={0.75} radius={[3, 3, 0, 0]} />
-              <Line yAxisId="right" type="monotone" dataKey="avg_predict"
-                    name="Sentiment moyen" stroke="#60a5fa" strokeWidth={2.5} dot={false} />
-            </ComposedChart>
-          </ResponsiveContainer>
+          <>
+            <ResponsiveContainer width="100%" height={200}>
+              <LineChart data={curve} syncId="sentiment" margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+                <CartesianGrid {...GRID} />
+                <XAxis dataKey="date" {...AXIS} hide />
+                <YAxis domain={[1, 5]} {...AXIS} width={44} />
+                <Tooltip {...TT} formatter={v => [`${v} / 5`, 'Sentiment moyen']} />
+                <Line type="monotone" dataKey="avg_predict" name="Sentiment moyen"
+                      stroke={C.acier} strokeWidth={2} dot={false} activeDot={{ r: 5, stroke: C.scene, strokeWidth: 2 }} />
+              </LineChart>
+            </ResponsiveContainer>
+            <ResponsiveContainer width="100%" height={120}>
+              <BarChart data={curve} syncId="sentiment" margin={{ top: 8, right: 12, bottom: 0, left: 0 }}>
+                <CartesianGrid {...GRID} />
+                <XAxis dataKey="date" {...AXIS} />
+                <YAxis {...AXIS} width={44} tickFormatter={v => v.toLocaleString('fr-FR')} />
+                <Tooltip {...TT} formatter={v => [v.toLocaleString('fr-FR'), 'Commentaires']} />
+                <Bar dataKey="count" name="Commentaires" fill={SERIES[2]} radius={[4, 4, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </>
         )}
       </div>
 
-      {/* ── Row : top products + worst products + distribution + langue ───── */}
       <div className="grid-4">
         <div className="card">
-          <div className="card-title">Produits les mieux notés (top 10)</div>
-          {!top10.length
-            ? <div className="empty">Aucune donnée</div>
-            : (
-          <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={top10} layout="vertical" margin={{ left: 10, right: 10 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1f2d40" horizontal={false} />
-              <XAxis type="number" domain={[0, 5]} stroke="#334155" tick={{ fontSize: 10, fill: '#64748b' }} />
-              <YAxis type="category" dataKey="asin" stroke="#334155" tick={{ fontSize: 9, fill: '#64748b' }} width={80} />
-              <Tooltip {...TT} />
-              <Bar dataKey="avg_rating" name="Note moy." radius={[0, 4, 4, 0]}>
-                {top10.map((_, i) => <Cell key={i} fill={`hsl(${210 + i * 6}, 70%, 55%)`} />)}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-          )}
+          <div className="card-title">Mieux notés</div>
+          <div className="card-sub">Top 10 des produits, note moyenne sur 5</div>
+          {!top10.length ? <div className="empty">Aucune donnée</div> : <ProductBars data={top10} color={C.acier} />}
         </div>
 
         <div className="card">
-          <div className="card-title">Produits les moins bien notés (top 10)</div>
-          {!worst10.length
-            ? <div className="empty">Aucune donnée</div>
-            : (
-          <ResponsiveContainer width="100%" height={220}>
-            <BarChart data={worst10} layout="vertical" margin={{ left: 10, right: 10 }}>
-              <CartesianGrid strokeDasharray="3 3" stroke="#1f2d40" horizontal={false} />
-              <XAxis type="number" domain={[0, 5]} stroke="#334155" tick={{ fontSize: 10, fill: '#64748b' }} />
-              <YAxis type="category" dataKey="asin" stroke="#334155" tick={{ fontSize: 9, fill: '#64748b' }} width={80} />
-              <Tooltip {...TT} />
-              <Bar dataKey="avg_rating" name="Note moy." radius={[0, 4, 4, 0]}>
-                {worst10.map((_, i) => <Cell key={i} fill={`hsl(${5 + i * 4}, 75%, 55%)`} />)}
-              </Bar>
-            </BarChart>
-          </ResponsiveContainer>
-          )}
+          <div className="card-title">Moins bien notés</div>
+          <div className="card-sub">10 produits les plus faibles, note moyenne sur 5</div>
+          {!worst10.length ? <div className="empty">Aucune donnée</div> : <ProductBars data={worst10} color={SERIES[1]} />}
         </div>
 
         <div className="card">
-          <div className="card-title">Distribution des notes{asin ? ` — ${asin}` : ''}</div>
+          <div className="card-title">Distribution des notes</div>
+          <div className="card-sub">{asin ? `Produit ${asin}` : 'Tous les produits'}</div>
           {!distribution
             ? <div className="spinner">Chargement…</div>
             : distribution.length === 0
               ? <div className="empty">Aucune donnée</div>
               : (
-          <ResponsiveContainer width="100%" height={220}>
-            <PieChart>
-              <Pie
-                data={distribution} dataKey="count" nameKey="star"
-                cx="50%" cy="50%" innerRadius={55} outerRadius={85}
-              >
-                {distribution.map((_, i) => <Cell key={i} fill={STAR_COLORS[i % 5]} />)}
-              </Pie>
-              <Legend
-                payload={distribution.map((d, i) => ({ value: `${d.star}★`, color: STAR_COLORS[i % 5], type: 'circle' }))}
-                wrapperStyle={{ fontSize: '0.72rem' }}
-              />
-              <Tooltip {...TT} formatter={(v, n) => [v, `${n} étoile(s)`]} />
-            </PieChart>
-          </ResponsiveContainer>
+            <>
+              <Donut data={distribution} dataKey="count" nameKey="star" colors={STEEL_RAMP}
+                     tooltip={(v, n) => [v.toLocaleString('fr-FR'), `${n} étoile(s)`]} />
+              <LegendList items={distribution.map((d, i) => ({
+                color: STEEL_RAMP[i % 5],
+                label: `${d.star}★`,
+                value: `${distTotal ? Math.round(d.count / distTotal * 100) : 0} %`,
+                extra: `(${d.count.toLocaleString('fr-FR')})`,
+              }))} />
+            </>
           )}
         </div>
 
         <div className="card">
-          <div className="card-title">Proportion des langues (top 3)</div>
+          <div className="card-title">Langues</div>
+          <div className="card-sub">Les 3 langues les plus présentes</div>
           {!langDist
             ? <div className="spinner">Chargement…</div>
             : langDist.length === 0
               ? <div className="empty">Aucune donnée</div>
               : (
-          <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '0.75rem' }}>
-            <ResponsiveContainer width="100%" height={140}>
-              <PieChart>
-                <Pie
-                  data={langDist} dataKey="count" nameKey="langue"
-                  cx="50%" cy="50%" innerRadius={38} outerRadius={60}
-                >
-                  {langDist.map((_, i) => <Cell key={i} fill={LANG_COLORS[i % 3]} />)}
-                </Pie>
-                <Tooltip {...TT} formatter={(v, n) => [v.toLocaleString(), n]} />
-              </PieChart>
-            </ResponsiveContainer>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.45rem', width: '100%' }}>
-              {langDist.map((d, i) => (
-                <div key={i} style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.78rem' }}>
-                  <div style={{ width: 8, height: 8, borderRadius: 2, background: LANG_COLORS[i % 3], flexShrink: 0 }} />
-                  <span style={{ color: '#94a3b8', minWidth: 24 }}>{d.langue}</span>
-                  <span style={{ color: '#f1f5f9', fontWeight: 600 }}>{d.pct}%</span>
-                  <span style={{ color: '#475569', fontSize: '0.68rem' }}>({d.count.toLocaleString()})</span>
-                </div>
-              ))}
-            </div>
-          </div>
+            <>
+              <Donut data={langDist} dataKey="count" nameKey="langue" colors={SERIES}
+                     tooltip={(v, n) => [v.toLocaleString('fr-FR'), n]} />
+              <LegendList items={langDist.map((d, i) => ({
+                color: SERIES[i % SERIES.length],
+                label: d.langue,
+                value: `${d.pct} %`,
+                extra: `(${d.count.toLocaleString('fr-FR')})`,
+              }))} />
+            </>
           )}
         </div>
       </div>
 
-      {/* ── Hater profiles ───────────────────────────────────────────────── */}
       <div className="card">
-        <div className="card-title">Profils de haters potentiels (≥ 2 reviews, note moy. ≤ 2.5)</div>
+        <div className="card-title">Profils de haters potentiels</div>
+        <div className="card-sub">Au moins 2 avis et une note moyenne de 2,5 ou moins</div>
         {!haters
           ? <div className="spinner">Chargement…</div>
           : haters.length === 0
@@ -193,8 +239,8 @@ export default function AnalystDashboard() {
               <thead>
                 <tr>
                   <th>Reviewer ID</th>
-                  <th>Nb reviews</th>
-                  <th>Note moy.</th>
+                  <th>Nb d'avis</th>
+                  <th>Note moyenne</th>
                   <th>Profil</th>
                 </tr>
               </thead>
@@ -204,16 +250,15 @@ export default function AnalystDashboard() {
                     <td className="mono">{h.reviewerID}</td>
                     <td>{h.review_count}</td>
                     <td>
-                      <span className="badge red">
-                        {'★'.repeat(Math.max(1, Math.round(h.avg_overall)))} {h.avg_overall}
-                      </span>
+                      <span style={{ letterSpacing: 1 }}>{'★'.repeat(Math.max(1, Math.round(h.avg_overall)))}</span>
+                      <span style={{ color: C.texte2, marginLeft: 8 }}>{h.avg_overall}</span>
                     </td>
                     <td>
                       {h.avg_overall <= 1.5
-                        ? <span className="badge red">Hater confirmé</span>
+                        ? <span className="badge lvl-3">Hater confirmé</span>
                         : h.avg_overall <= 2.0
-                          ? <span className="badge amber">Critique sévère</span>
-                          : <span className="badge green">Cohérent</span>}
+                          ? <span className="badge lvl-2">Critique sévère</span>
+                          : <span className="badge lvl-1">Cohérent</span>}
                     </td>
                   </tr>
                 ))}

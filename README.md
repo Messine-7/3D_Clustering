@@ -4,7 +4,7 @@ Analyse de sentiment et clustering d'avis clients Amazon, avec un LLM local qui 
 
 Un clustering de texte présenté en nuage de points 2D est dur à interpréter : on voit des taches de couleur et une liste de mots-clés, et le reste est laissé au lecteur. Ce projet propose trois niveaux de lecture pour chaque groupe d'avis :
 
-1. **Une vue 3D interactive** des clusters (three.js) ;
+1. **Une vue 3D interactive** des clusters (three.js, rendu allégé) : les avis d'un même cluster sont reliés en constellation, chaque cluster est titré par son mot dominant et la scène tourne lentement au repos ;
 2. **Un nuage de mots** par cluster, pondéré par TF-IDF ;
 3. **L'avis d'un LLM** (Gemma 4 via Ollama, en local) qui reçoit les chiffres du cluster et des exemples d'avis, puis rend une *synthèse* (de quoi parle le groupe, quel sentiment domine) et un *avis d'analyste* (groupe cohérent ou fourre-tout, ce que révèlent les chiffres, une action concrète).
 
@@ -17,11 +17,11 @@ En parallèle, chaque avis est noté de 1 à 5 étoiles par un modèle BERT de s
 - Produits les mieux et les moins bien notés, distribution des notes, filtre par produit
 - Profils de clients systématiquement négatifs, avec l'écart entre leur note et le ton de leurs avis
 - Répartition des langues
+- Clusters en 3D en tête de page ; un clic sur un cluster ouvre son nuage de mots et l'analyse du LLM
 
-**Tableau de bord Data Science**
+**Tableau de bord Monitoring**
 - Note réelle vs note prédite par BERT : par étoile, dans le temps, accuracy et RMSE
 - Temps de chaque étape du pipeline (fetch → détection de langue → BERT → insert)
-- Clusters en 3D ; un clic sur un cluster ouvre son nuage de mots et l'analyse du LLM
 
 ## Architecture
 
@@ -39,7 +39,7 @@ flowchart LR
   D2 -- "TF-IDF + K-Means<br/>k choisi par silhouette" --> K[("ClickHouse<br/>mots-clés + analyses")]
   D2 <-- "chiffres + exemples<br/>par cluster" --> L["LLM local<br/>Ollama · Gemma 4"]
   R & C & K --> API["FastAPI"]
-  API --> F["React + Vite<br/>Data Analyst · Data Science"]
+  API --> F["React + Vite<br/>Data Analyst · Monitoring"]
 ```
 
 | Brique | Rôle |
@@ -47,7 +47,7 @@ flowchart LR
 | **ClickHouse** | Base colonnaire : avis bruts, avis enrichis, métriques du pipeline, résultats du clustering |
 | **Apache Airflow** | Orchestration des deux pipelines (LocalExecutor, métadonnées dans PostgreSQL) |
 | **BERT** (`nlptown/bert-base-multilingual-uncased-sentiment`) exporté en **ONNX** | Note de 1 à 5 étoiles prédite pour chaque avis, servie par un service FastAPI + onnxruntime |
-| **scikit-learn** | TF-IDF, K-Means, score de silhouette, projection 3D (TruncatedSVD) |
+| **scikit-learn** | TF-IDF, K-Means, score de silhouette, projection 3D (TruncatedSVD sur la matrice TF-IDF du K-Means, calculée dans le DAG) |
 | **Ollama + Gemma 4** | Synthèse et avis sur chaque cluster, via l'API compatible OpenAI (Gemini en alternative) |
 | **FastAPI** | API de lecture pour les tableaux de bord |
 | **React, Recharts, three.js** | Tableaux de bord et vue 3D |
@@ -143,7 +143,7 @@ data_source/    notebook d'exploration (données non versionnées)
 ## Limites et suites possibles
 - **Débit** : 10 avis toutes les 2 minutes, c'est volontairement un flux simulé. Il faudrait environ 27 jours pour traiter tout le jeu de données. Un lot de rattrapage plus gros accélérerait le démarrage.
 - **Service d'inférence ONNX** (`inference/`) : le modèle est exporté en ONNX à la première étape du `docker build` (qui télécharge le modèle, environ 700 Mo, depuis Hugging Face) ; l'image finale ne contient pas PyTorch. Une quantification int8 (`onnxruntime.quantization.quantize_dynamic`) pourrait encore diviser le temps d'inférence par deux environ, au prix d'une légère perte de précision.
-- **Clustering** : il est recalculé sur tous les avis à chaque passage, et la projection 3D l'est à chaque appel d'API. C'est adapté à une démonstration, pas à des millions d'avis.
+- **Clustering** : il est recalculé sur tous les avis à chaque passage, de même que sa projection 3D (table `cluster_points`). C'est adapté à une démonstration, pas à des millions d'avis.
 - **Sécurité** : les identifiants par défaut (Airflow, ClickHouse sans mot de passe) sont prévus pour un usage local uniquement ; les ports sont publiés sur `127.0.0.1`.
 
 ## Licence
