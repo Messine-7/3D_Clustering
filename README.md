@@ -33,6 +33,7 @@ flowchart LR
     D2["kmeans_pipeline<br/>toutes les 10 min"]
   end
   R --> D1
+  D1 <-- "textes / notes 1 à 5" --> INF["Service d'inférence<br/>BERT ONNX"]
   D1 -- "langue, ratio d'utilité,<br/>note prédite (BERT)" --> C[("ClickHouse<br/>reviews_cleaned")]
   C --> D2
   D2 -- "TF-IDF + K-Means<br/>k choisi par silhouette" --> K[("ClickHouse<br/>mots-clés + analyses")]
@@ -45,7 +46,7 @@ flowchart LR
 |---|---|
 | **ClickHouse** | Base colonnaire : avis bruts, avis enrichis, métriques du pipeline, résultats du clustering |
 | **Apache Airflow** | Orchestration des deux pipelines (LocalExecutor, métadonnées dans PostgreSQL) |
-| **Transformers** (`nlptown/bert-base-multilingual-uncased-sentiment`) | Note de 1 à 5 étoiles prédite pour chaque avis |
+| **BERT** (`nlptown/bert-base-multilingual-uncased-sentiment`) exporté en **ONNX** | Note de 1 à 5 étoiles prédite pour chaque avis, servie par un service FastAPI + onnxruntime |
 | **scikit-learn** | TF-IDF, K-Means, score de silhouette, projection 3D (TruncatedSVD) |
 | **Ollama + Gemma 4** | Synthèse et avis sur chaque cluster, via l'API compatible OpenAI (Gemini en alternative) |
 | **FastAPI** | API de lecture pour les tableaux de bord |
@@ -58,7 +59,7 @@ flowchart LR
 Toutes les 2 minutes, prend les 10 avis les plus anciens pas encore traités et :
 - calcule le **ratio d'utilité** (votes utiles / votes totaux) ;
 - **détecte la langue** (`langdetect`) ;
-- **prédit la note** avec BERT. Le titre de l'avis est répété devant le texte pour peser plus qu'un texte long et bruité ;
+- **prédit la note** avec BERT, en appelant le service d'inférence ONNX (`POST /predict`). Le modèle y est chargé une seule fois au démarrage au lieu d'être rechargé à chaque exécution. Le titre de l'avis est répété devant le texte pour peser plus qu'un texte long et bruité ;
 - écrit le résultat dans `reviews_cleaned` et le temps de chaque étape dans `pipeline_runs`.
 
 ### `kmeans_pipeline` — clustering et analyse par LLM
@@ -94,11 +95,14 @@ pip install clickhouse-driver
 python scripts/load_data.py --limit 5000   # échantillon ; sans --limit pour tout charger
 ```
 
+> **Premier lancement : prévoir du temps.** Le service d'inférence télécharge le modèle BERT depuis Hugging Face (environ 700 Mo) puis l'exporte en ONNX pendant le `docker build`. Selon la connexion, comptez de 5 à 15 minutes, et environ 1,1 Go pour l'image finale. Les builds suivants réutilisent le cache Docker et sont quasi immédiats.
+
 | Service | URL |
 |---|---|
 | Tableaux de bord | http://localhost:5173 |
 | API (Swagger) | http://localhost:8010/docs |
 | Airflow | http://localhost:8080 (admin / mot de passe de `.env`) |
+| Service d'inférence (Swagger) | http://localhost:8001/docs |
 | ClickHouse (éditeur SQL) | http://localhost:8123/play (utilisateur `default`, sans mot de passe) |
 
 Dans Airflow, activez `reviews_pipeline` et `kmeans_pipeline`. Les premiers résultats apparaissent après quelques minutes.
@@ -128,7 +132,7 @@ Avec Gemma 4, l'appel envoie `reasoning_effort: "none"` : sans ce réglage, le m
 airflow/        image Airflow + DAG (reviews_pipeline, kmeans_pipeline)
 api/            API FastAPI
 frontend/       React + Vite (tableaux de bord, vue 3D)
-inference/      service d'inférence ONNX (expérimental, voir plus bas)
+inference/      service d'inférence ONNX (BERT exporté au build, note 1 à 5)
 init/           création des tables ClickHouse
 scripts/        chargement des données, tests du LLM
 data_source/    notebook d'exploration (données non versionnées)
@@ -136,7 +140,7 @@ data_source/    notebook d'exploration (données non versionnées)
 
 ## Limites et suites possibles
 - **Débit** : 10 avis toutes les 2 minutes, c'est volontairement un flux simulé. Il faudrait environ 27 jours pour traiter tout le jeu de données. Un lot de rattrapage plus gros accélérerait le démarrage.
-- **Service d'inférence ONNX** (`inference/`) : DistilBERT multilingue exporté en ONNX, chargé une fois et gardé en mémoire. Il est prévu pour remplacer le BERT rechargé à chaque exécution du DAG, mais il n'est pas encore branché au pipeline. Pour générer le modèle : `python inference/export_model.py`.
+- **Service d'inférence ONNX** (`inference/`) : le modèle est exporté en ONNX à la première étape du `docker build` (qui télécharge le modèle, environ 700 Mo, depuis Hugging Face) ; l'image finale ne contient pas PyTorch. Une quantification int8 (`onnxruntime.quantization.quantize_dynamic`) pourrait encore diviser le temps d'inférence par deux environ, au prix d'une légère perte de précision.
 - **Clustering** : il est recalculé sur tous les avis à chaque passage, et la projection 3D l'est à chaque appel d'API. C'est adapté à une démonstration, pas à des millions d'avis.
 - **Sécurité** : les identifiants par défaut (Airflow, ClickHouse sans mot de passe) sont prévus pour un usage local uniquement ; les ports sont publiés sur `127.0.0.1`.
 

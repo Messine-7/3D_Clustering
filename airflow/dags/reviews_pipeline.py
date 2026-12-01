@@ -1,15 +1,16 @@
 """
 DAG: reviews_pipeline
-Toutes les 2 min, récupère les 10 reviews non traitées les plus récentes,
-calcule ratio_helpfull, détecte la langue, prédit la note via BERT
-(nlptown/bert-base-multilingual-uncased-sentiment), insère dans
-amazon.reviews_cleaned et enregistre les temps d'exécution par étape
-dans amazon.pipeline_runs.
+Toutes les 2 min, récupère les 10 reviews non traitées les plus anciennes,
+calcule ratio_helpfull, détecte la langue, prédit la note via le service
+d'inférence ONNX (nlptown/bert-base-multilingual-uncased-sentiment, voir
+inference/), insère dans amazon.reviews_cleaned et enregistre les temps
+d'exécution par étape dans amazon.pipeline_runs.
 """
 
 from airflow import DAG
 from airflow.operators.python import PythonOperator
 from datetime import datetime, timedelta, timezone
+import os
 import time
 import logging
 
@@ -30,6 +31,9 @@ CH_CONN = dict(
 
 BATCH_SIZE = 10
 
+# Service d'inférence ONNX (modèle chargé une fois, gardé en mémoire)
+INFERENCE_URL = os.environ.get("INFERENCE_URL", "http://inference:8001").rstrip("/")
+
 
 def _detecter_langue(texte: str) -> str:
     from langdetect import detect
@@ -42,16 +46,11 @@ def _detecter_langue(texte: str) -> str:
 
 
 def fetch_clean_insert(**_context):
-    import os
+    import requests
     from clickhouse_driver import Client
-    from transformers import pipeline as hf_pipeline
     from langdetect import DetectorFactory
 
     DetectorFactory.seed = 0
-
-    hf_home = os.environ.get("HF_HOME", "/opt/airflow/hf_cache")
-    log.info("HF_HOME = %s", hf_home)
-    os.makedirs(hf_home, exist_ok=True)
 
     client = Client(**CH_CONN)
 
@@ -96,24 +95,19 @@ def fetch_clean_insert(**_context):
     langues = [_detecter_langue(row[3]) for row in rows]
     t_lang_ms = int((time.perf_counter() - t0) * 1000)
 
-    # ── 3. BERT inference ─────────────────────────────────────────────────────
-    log.info("Chargement du modèle BERT depuis %s ...", hf_home)
-    t0 = time.perf_counter()
-    classifier = hf_pipeline(
-        "sentiment-analysis",
-        model="nlptown/bert-base-multilingual-uncased-sentiment",
-        truncation=True,
-        max_length=512,
-    )
+    # ── 3. BERT inference (service ONNX) ──────────────────────────────────────
     # Le summary est répété 3× en tête pour lui donner plus de poids
     # face au reviewText qui peut être long et bruité
     texts = [
         (f"{row[2]}. {row[2]}. {row[2]}. {row[3]}" if row[2] and row[2].strip() else row[3])[:512]
         for row in rows
     ]
-    predictions = classifier(texts, batch_size=BATCH_SIZE)
+    t0 = time.perf_counter()
+    resp = requests.post(f"{INFERENCE_URL}/predict", json={"texts": texts}, timeout=120)
+    resp.raise_for_status()
+    predictions = resp.json()["predictions"]
     t_bert_ms = int((time.perf_counter() - t0) * 1000)
-    log.info("BERT terminé en %d ms", t_bert_ms)
+    log.info("BERT (ONNX) terminé en %d ms", t_bert_ms)
 
     # ── 4. Build batch ────────────────────────────────────────────────────────
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -122,7 +116,7 @@ def fetch_clean_insert(**_context):
         votes_utiles = helpful[0] if helpful else 0
         votes_totaux = helpful[1] if len(helpful) > 1 else 0
         ratio = float(votes_utiles / votes_totaux * 100) if votes_totaux > 0 else None
-        overall_predict = int(pred["label"].split()[0])
+        overall_predict = int(pred["overall_predict"])  # 1 à 5
 
         batch.append({
             "reviewerID":      reviewer_id,

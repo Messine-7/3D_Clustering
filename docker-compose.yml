@@ -55,27 +55,20 @@ services:
       timeout: 5s
       retries: 10
 
-  # ── Model Seeder (one-shot : copie le modèle BERT depuis le cache Linux) ───
-  model-seeder:
-    image: alpine
-    container_name: amazon_model_seeder
-    volumes:
-      - ${HOME}/.cache/huggingface/hub:/src:ro
-      - bert_models:/dst
-    command: >
-      sh -c "
-        MODEL=models--nlptown--bert-base-multilingual-uncased-sentiment;
-        if [ ! -d /dst/hub/$$MODEL ]; then
-          echo 'Copie du modele BERT...';
-          mkdir -p /dst/hub;
-          cp -r /src/$$MODEL /dst/hub/;
-          chown -R 50000:0 /dst;
-          echo 'Copie terminee.';
-        else
-          echo 'Modele deja present, rien a faire.';
-        fi
-      "
-    restart: "no"
+  # ── Service d'inférence ONNX (note 1 à 5 prédite par BERT) ────────────────
+  # Le modèle est exporté en ONNX au build, chargé une fois au démarrage
+  # et gardé en mémoire. Appelé par le DAG reviews_pipeline.
+  inference:
+    build: ./inference
+    container_name: amazon_inference
+    ports:
+      - "127.0.0.1:8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
 
   # ── Airflow Init (one-shot : migration + création user) ───────────────────
   airflow-init:
@@ -84,22 +77,17 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-      model-seeder:
-        condition: service_completed_successfully
     environment:
       AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
       AIRFLOW__CORE__EXECUTOR: LocalExecutor
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
-      HF_HOME: /opt/airflow/bert_models
       AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
       GOOGLE_AI: ${GOOGLE_AI}
       LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
       LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
     extra_hosts:
       - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
-    volumes:
-      - bert_models:/opt/airflow/bert_models
     entrypoint:
       - bash
       - -c
@@ -128,7 +116,6 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
       AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: "600"
-      HF_HOME: /opt/airflow/bert_models
       PYTHONWARNINGS: "ignore::SyntaxWarning:azure.synapse.artifacts"
       GOOGLE_AI: ${GOOGLE_AI}
       LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
@@ -138,7 +125,6 @@ services:
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - airflow_logs:/opt/airflow/logs
-      - bert_models:/opt/airflow/bert_models
     depends_on:
       airflow-init:
         condition: service_completed_successfully
@@ -156,21 +142,22 @@ services:
       AIRFLOW__CORE__LOAD_EXAMPLES: "false"
       AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
       AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: "600"
-      HF_HOME: /opt/airflow/bert_models
       PYTHONWARNINGS: "ignore::SyntaxWarning:azure.synapse.artifacts"
       GOOGLE_AI: ${GOOGLE_AI}
       LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
       LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+      INFERENCE_URL: http://inference:8001   # service ONNX appelé par reviews_pipeline
     extra_hosts:
       - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
     volumes:
       - ./airflow/dags:/opt/airflow/dags
       - airflow_logs:/opt/airflow/logs
-      - bert_models:/opt/airflow/bert_models
     depends_on:
       airflow-init:
         condition: service_completed_successfully
       clickhouse:
+        condition: service_healthy
+      inference:
         condition: service_healthy
     command: scheduler
 
@@ -189,4 +176,3 @@ volumes:
   clickhouse_data:
   postgres_data:
   airflow_logs:
-  bert_models:

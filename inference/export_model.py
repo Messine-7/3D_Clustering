@@ -1,19 +1,25 @@
 """
-Exporte lxyuan/distilbert-base-multilingual-cased-sentiments-student
-en ONNX dans MODEL_DIR. Exécuté une seule fois au docker build.
+Exporte nlptown/bert-base-multilingual-uncased-sentiment en ONNX dans MODEL_DIR.
+Exécuté une seule fois, à la première étape du docker build (voir Dockerfile).
+
+Le modèle classe un texte en 5 classes « 1 star » … « 5 stars » :
+la note prédite se lit directement, sans conversion.
+
+Hors Docker :
+    pip install -r requirements-export.txt
+    python export_model.py
 """
 import os
 from pathlib import Path
-from optimum.onnxruntime import ORTModelForSequenceClassification
+
+from optimum.exporters.onnx import main_export
 from transformers import AutoTokenizer
 
-MODEL_NAME = "lxyuan/distilbert-base-multilingual-cased-sentiments-student"
+MODEL_NAME = "nlptown/bert-base-multilingual-uncased-sentiment"
 MODEL_DIR = Path(os.getenv("MODEL_DIR", "models/sentiment_onnx"))
 
 MODEL_DIR.mkdir(parents=True, exist_ok=True)
 print(f"Export de {MODEL_NAME} vers {MODEL_DIR}")
-model = ORTModelForSequenceClassification.from_pretrained(MODEL_NAME, export=True)
-tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
-model.save_pretrained(MODEL_DIR)
-tokenizer.save_pretrained(MODEL_DIR)
+main_export(MODEL_NAME, output=MODEL_DIR, task="text-classification")
+AutoTokenizer.from_pretrained(MODEL_NAME).save_pretrained(MODEL_DIR)
 print("Export terminé.")
