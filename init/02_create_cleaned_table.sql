@@ -9,8 +9,7 @@ CREATE TABLE IF NOT EXISTS amazon.reviews_cleaned
     langue          String,
     overall_predict UInt8,
     unixReviewTime  DateTime,
-    ingestedAt      DateTime,
-    cat_neighborh   Int8 DEFAULT -1
+    ingestedAt      DateTime
 )
 ENGINE = MergeTree()
 ORDER BY (asin, unixReviewTime)

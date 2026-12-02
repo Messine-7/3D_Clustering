@@ -136,7 +136,7 @@ Pour vérifier le LLM : `python scripts/test_llm.py`.
 Le LLM est appelé par l'API compatible OpenAI. Il suffit de changer `LLM_BASE_URL` et `LLM_MODEL` dans `.env` :
 - Ollama sur la même machine : `http://host.docker.internal:11434/v1`
 - Ollama sur une autre machine (par exemple un PC avec GPU joint par Tailscale) : `https://<machine>.<tailnet>.ts.net:11434/v1`
-- Gemini à la place : renseigner `GOOGLE_AI`, puis dans `airflow/dags/kmeans_pipeline.py` décommenter les lignes `# [Gemini]` et commenter les lignes `# [Gemma]`.
+- Gemini à la place : `LLM_PROVIDER=gemini` et la clé `GOOGLE_AI` dans `.env` (modèle `gemini-2.5-flash`, modifiable par `GEMINI_MODEL`). Vérifier la clé avec `python scripts/test_google_ai.py`.
 
 Avec Gemma 4, l'appel envoie `reasoning_effort: "none"` : sans ce réglage, le modèle consomme ses tokens en raisonnement et sa réponse arrive vide ou coupée.
 
@@ -144,10 +144,17 @@ Avec Gemma 4, l'appel envoie `reasoning_effort: "none"` : sans ce réglage, le m
 
 | Endpoint | Description |
 |---|---|
-| `GET /reviews`, `/reviews/{reviewer_id}` | Avis bruts, filtres par produit et par note |
+| `GET /reviews` | Avis bruts, filtres par produit et par note |
 | `GET /products/stats`, `/products/{asin}/stats` | Statistiques par produit |
 | `GET /analytics/*` | Courbe de sentiment, meilleurs et pires produits, langues, distribution, métriques du pipeline |
 | `GET /datascience/*` | Réel vs prédit, accuracy et RMSE, mots-clés et analyses des clusters, points 3D |
+
+Exemples :
+```bash
+curl "http://localhost:8010/reviews?asin=120401325X&limit=5"
+curl "http://localhost:8010/products/stats?limit=10"
+curl -X POST http://localhost:8001/predict -H "Content-Type: application/json"   -d '{"texts": ["Great case, fits perfectly.", "Broke after two days."]}'
+```
 
 ## Structure
 

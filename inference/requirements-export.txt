@@ -1,8 +1,8 @@
 # Dépendances de l'export ONNX (étape 1 du Dockerfile).
 # torch est installé avant, depuis l'index CPU ; il est figé ici pour que pip
 # ne le remplace pas par une version CUDA tirée par une autre dépendance.
-# onnx et onnxruntime sont figés pour que le modèle exporté reste lisible
-# par l'onnxruntime du service (requirements.txt).
+# onnx et onnxruntime sont figés pour un export reproductible ; le service
+# (requirements.txt, onnxruntime-gpu plus récent) lit ces modèles sans conversion.
 torch==2.3.1
 optimum==1.20.0
 transformers==4.40.0

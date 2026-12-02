@@ -25,19 +25,9 @@ if not api_key:
     print("[ERREUR] Clé GOOGLE_AI absente ou vide dans .env")
     sys.exit(1)
 
-print(f"Clé lue  : {api_key[:6]}...{api_key[-4:]}  (longueur : {len(api_key)})")
+print(f"Clé lue (longueur : {len(api_key)})")
 
-# ── 2. Vérification du format ─────────────────────────────────────────────────
-# Les clés Gemini valides commencent par "AIza" (39 caractères)
-if not api_key.startswith('AIza'):
-    print(
-        f"[AVERTISSEMENT] La clé ne commence pas par 'AIza'.\n"
-        f"  Format attendu : AIzaSy...  (39 chars)\n"
-        f"  Clé actuelle  : {api_key[:10]}...\n"
-        f"  Générez une nouvelle clé sur : https://aistudio.google.com/app/apikey"
-    )
-
-# ── 3. Import du package ──────────────────────────────────────────────────────
+# ── 2. Import du package ──────────────────────────────────────────────────────
 try:
     from google import genai
 except ImportError:
@@ -45,7 +35,7 @@ except ImportError:
     print("  pip install google-genai")
     sys.exit(1)
 
-# ── 4. Appel API ──────────────────────────────────────────────────────────────
+# ── 3. Appel API ──────────────────────────────────────────────────────────────
 print("\nAppel à Gemini 2.5 Flash...")
 try:
     client = genai.Client(api_key=api_key)

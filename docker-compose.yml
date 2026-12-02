@@ -1,3 +1,18 @@
+# Configuration commune aux trois conteneurs Airflow (ancre YAML)
+x-airflow-env: &airflow-env
+  AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+  AIRFLOW__CORE__EXECUTOR: LocalExecutor
+  AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+  AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
+  AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: "600"
+  PYTHONWARNINGS: "ignore::SyntaxWarning:azure.synapse.artifacts"
+  # LLM qui synthétise les clusters (voir .env.example)
+  LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+  LLM_BASE_URL: ${LLM_BASE_URL:-}
+  LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+  GOOGLE_AI: ${GOOGLE_AI:-}
+  INFERENCE_URL: http://inference:8001
+
 services:
 
   # ── ClickHouse ────────────────────────────────────────────────────────────
@@ -26,7 +41,7 @@ services:
     build: ./api
     container_name: amazon_api
     ports:
-      - "127.0.0.1:8010:8000"   # 8000 est pris par rag-local-api
+      - "127.0.0.1:8010:8000"
     environment:
       CLICKHOUSE_HOST: clickhouse
       CLICKHOUSE_PORT: 9000
@@ -55,9 +70,9 @@ services:
       timeout: 5s
       retries: 10
 
-  # ── Service d'inférence ONNX (note 1 à 5 prédite par BERT) ────────────────
-  # Le modèle est exporté en ONNX au build, chargé une fois au démarrage
-  # et gardé en mémoire. Appelé par le DAG reviews_pipeline.
+  # ── Service d'inférence ONNX (note BERT, embeddings, UMAP) ────────────────
+  # Les modèles sont exportés en ONNX au build, chargés une fois au démarrage
+  # et gardés en mémoire. Appelé par les deux DAG.
   inference:
     build: ./inference
     container_name: amazon_inference
@@ -90,14 +105,8 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
+      <<: *airflow-env
       AIRFLOW_ADMIN_PASSWORD: ${AIRFLOW_ADMIN_PASSWORD:-admin}
-      GOOGLE_AI: ${GOOGLE_AI}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
-      LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
     extra_hosts:
       - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
     entrypoint:
@@ -123,15 +132,7 @@ services:
     ports:
       - "127.0.0.1:8080:8080"
     environment:
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
-      AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: "600"
-      PYTHONWARNINGS: "ignore::SyntaxWarning:azure.synapse.artifacts"
-      GOOGLE_AI: ${GOOGLE_AI}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
-      LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
+      <<: *airflow-env
     extra_hosts:
       - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
     volumes:
@@ -149,16 +150,7 @@ services:
     build: ./airflow
     container_name: amazon_airflow_scheduler
     environment:
-      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
-      AIRFLOW__CORE__EXECUTOR: LocalExecutor
-      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
-      AIRFLOW__WEBSERVER__SECRET_KEY: ${AIRFLOW_SECRET_KEY:-change-me}
-      AIRFLOW__SCHEDULER__SCHEDULER_ZOMBIE_TASK_THRESHOLD: "600"
-      PYTHONWARNINGS: "ignore::SyntaxWarning:azure.synapse.artifacts"
-      GOOGLE_AI: ${GOOGLE_AI}
-      LLM_BASE_URL: ${LLM_BASE_URL:-}   # LLM compatible OpenAI qui décrit les clusters (voir .env.example)
-      LLM_MODEL: ${LLM_MODEL:-gemma4:12b}
-      INFERENCE_URL: http://inference:8001   # service ONNX appelé par reviews_pipeline
+      <<: *airflow-env
     extra_hosts:
       - "host.docker.internal:host-gateway"   # Ollama lancé sur la machine hôte
     volumes:

@@ -102,7 +102,6 @@ main { flex: 1; padding: var(--space-48); }
 .grid-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-48); }
 .grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-48); }
 .gap    { display: flex; flex-direction: column; gap: var(--space-48); }
-.full   { grid-column: 1 / -1; }
 
 @media (max-width: 1300px) { .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 980px)  { .grid-3, .grid-2 { grid-template-columns: minmax(0, 1fr); } }
@@ -188,35 +187,7 @@ select {
   color: var(--acier);
 }
 
-/* ── Tableau ── */
-.table-wrap { overflow-x: auto; }
-table { width: 100%; border-collapse: collapse; font-size: 14px; }
-th {
-  text-align: left; padding: 10px 14px;
-  color: var(--texte-2); font-weight: 600; font-size: 13px;
-  border-bottom: 2px solid var(--creux); white-space: nowrap;
-}
-td { padding: 12px 14px; border-bottom: 1px solid var(--creux); white-space: nowrap; }
-tbody tr { transition: background var(--duree-courte) var(--courbe-matiere); }
-tbody tr:hover td { background: rgba(28, 28, 30, 0.03); }
-
 .mono { font-family: var(--mono); font-size: 13px; color: var(--texte-2); }
-
-/* ── Pastilles ── */
-.badge {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 4px 12px;
-  border-radius: 9999px;
-  font-size: 13px; font-weight: 600;
-  background: var(--scene);
-  box-shadow: var(--relief-1);
-  color: var(--encre);
-}
-.badge::before { content: ''; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-.badge.lvl-3::before { background: var(--encre); }
-.badge.lvl-2::before { background: #5F5D5C; }
-.badge.lvl-1::before { background: #9A9796; }
-.badge.plain::before { display: none; }
 
 /* ── Vide / chargement ── */
 .empty, .spinner {

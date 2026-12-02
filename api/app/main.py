@@ -1,18 +1,31 @@
-from fastapi import FastAPI, Query, HTTPException
+import os
+from datetime import datetime
+from typing import Optional
+
+from clickhouse_driver import Client
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from typing import Optional
-from datetime import datetime
+
 from .db import get_client
 
 app = FastAPI(title="Amazon Reviews API", version="1.0.0")
 
+# Le frontend passe par le proxy de Vite (même origine) ; CORS ne sert qu'aux appels
+# directs depuis un navigateur. Lecture seule, origines locales uniquement.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
+    allow_origins=os.getenv("CORS_ORIGINS", "http://localhost:5173").split(","),
+    allow_methods=["GET"],
     allow_headers=["*"],
 )
+
+DB = Depends(get_client)
+
+
+REVIEW_COLUMNS = ["reviewerID", "asin", "reviewerName", "helpful", "reviewText",
+                  "overall", "summary", "reviewTime", "unixReviewTime"]
+STATS_COLUMNS = ["asin", "review_count", "avg_rating", "min_rating", "max_rating"]
 
 
 class Review(BaseModel):
@@ -35,11 +48,10 @@ class ProductStats(BaseModel):
     max_rating: float
 
 
-# ─── Endpoints existants ──────────────────────────────────────────────────────
+# ─── Avis et produits ─────────────────────────────────────────────────────────
 
 @app.get("/health")
-def health():
-    client = get_client()
+def health(client: Client = DB):
     client.execute("SELECT 1")
     return {"status": "ok"}
 
@@ -51,8 +63,8 @@ def list_reviews(
     max_rating: Optional[float] = Query(None, ge=1, le=5),
     limit: int = Query(20, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    client: Client = DB,
 ):
-    client = get_client()
     conditions, params = [], {}
     if asin:
         conditions.append("asin = %(asin)s"); params["asin"] = asin
@@ -64,38 +76,17 @@ def list_reviews(
     params.update({"limit": limit, "offset": offset})
     rows = client.execute(
         f"""
-        SELECT reviewerID, asin, reviewerName, helpful,
-               reviewText, overall, summary, reviewTime, unixReviewTime
+        SELECT {", ".join(REVIEW_COLUMNS)}
         FROM reviews {where}
         ORDER BY unixReviewTime DESC
         LIMIT %(limit)s OFFSET %(offset)s
         """, params,
     )
-    keys = ["reviewerID","asin","reviewerName","helpful","reviewText","overall","summary","reviewTime","unixReviewTime"]
-    return [Review(**dict(zip(keys, row))) for row in rows]
-
-
-@app.get("/reviews/{reviewer_id}", response_model=list[Review])
-def reviews_by_reviewer(reviewer_id: str, limit: int = Query(20, ge=1, le=500)):
-    client = get_client()
-    rows = client.execute(
-        """
-        SELECT reviewerID, asin, reviewerName, helpful,
-               reviewText, overall, summary, reviewTime, unixReviewTime
-        FROM reviews WHERE reviewerID = %(reviewer_id)s
-        ORDER BY unixReviewTime DESC LIMIT %(limit)s
-        """,
-        {"reviewer_id": reviewer_id, "limit": limit},
-    )
-    if not rows:
-        raise HTTPException(status_code=404, detail="Reviewer not found")
-    keys = ["reviewerID","asin","reviewerName","helpful","reviewText","overall","summary","reviewTime","unixReviewTime"]
-    return [Review(**dict(zip(keys, row))) for row in rows]
+    return [Review(**dict(zip(REVIEW_COLUMNS, row))) for row in rows]
 
 
 @app.get("/products/stats", response_model=list[ProductStats])
-def product_stats(limit: int = Query(50, ge=1, le=500), min_reviews: int = Query(1, ge=1)):
-    client = get_client()
+def product_stats(limit: int = Query(50, ge=1, le=500), min_reviews: int = Query(1, ge=1), client: Client = DB):
     rows = client.execute(
         """
         SELECT asin, count() AS rc, avg(overall), min(overall), max(overall)
@@ -104,13 +95,11 @@ def product_stats(limit: int = Query(50, ge=1, le=500), min_reviews: int = Query
         """,
         {"limit": limit, "min_reviews": min_reviews},
     )
-    keys = ["asin","review_count","avg_rating","min_rating","max_rating"]
-    return [ProductStats(**dict(zip(keys, row))) for row in rows]
+    return [ProductStats(**dict(zip(STATS_COLUMNS, row))) for row in rows]
 
 
 @app.get("/products/{asin}/stats", response_model=ProductStats)
-def product_detail_stats(asin: str):
-    client = get_client()
+def product_detail_stats(asin: str, client: Client = DB):
     rows = client.execute(
         """
         SELECT asin, count(), avg(overall), min(overall), max(overall)
@@ -120,15 +109,13 @@ def product_detail_stats(asin: str):
     )
     if not rows:
         raise HTTPException(status_code=404, detail="Product not found")
-    keys = ["asin","review_count","avg_rating","min_rating","max_rating"]
-    return ProductStats(**dict(zip(keys, rows[0])))
+    return ProductStats(**dict(zip(STATS_COLUMNS, rows[0])))
 
 
 # ─── Dashboard Analyst ────────────────────────────────────────────────────────
 
 @app.get("/analytics/sentiment-curve")
-def sentiment_curve(asin: Optional[str] = None):
-    client = get_client()
+def sentiment_curve(asin: Optional[str] = None, client: Client = DB):
     where = "WHERE asin = %(asin)s" if asin else ""
     params = {"asin": asin} if asin else {}
     rows = client.execute(
@@ -148,40 +135,18 @@ def sentiment_curve(asin: Optional[str] = None):
     ]
 
 
-@app.get("/analytics/top-products")
-def top_products(limit: int = Query(10, ge=1, le=50)):
-    client = get_client()
+def _ranked_products(client: Client, limit: int, best: bool) -> list[dict]:
+    """Produits classés par note moyenne prédite (au moins 2 avis prédits)."""
+    order = "DESC" if best else "ASC"  # valeur fixe, jamais issue de la requête
     rows = client.execute(
-        """
-        SELECT asin,
-               round(avg(overall_predict), 2)  AS avg_rating,
-               count()                         AS cnt
-        FROM reviews_cleaned
-        WHERE overall_predict > 0
-        GROUP BY asin HAVING cnt >= 2
-        ORDER BY avg_rating DESC, cnt DESC
-        LIMIT %(limit)s
-        """,
-        {"limit": limit},
-    )
-    return [
-        {"asin": r[0], "avg_rating": r[1], "review_count": r[2]}
-        for r in rows
-    ]
-
-
-@app.get("/analytics/worst-products")
-def worst_products(limit: int = Query(10, ge=1, le=50)):
-    client = get_client()
-    rows = client.execute(
-        """
+        f"""
         SELECT asin,
                round(avg(overall_predict), 2) AS avg_rating,
                count()                        AS cnt
         FROM reviews_cleaned
         WHERE overall_predict > 0
         GROUP BY asin HAVING cnt >= 2
-        ORDER BY avg_rating ASC, cnt DESC
+        ORDER BY avg_rating {order}, cnt DESC
         LIMIT %(limit)s
         """,
         {"limit": limit},
@@ -189,9 +154,18 @@ def worst_products(limit: int = Query(10, ge=1, le=50)):
     return [{"asin": r[0], "avg_rating": r[1], "review_count": r[2]} for r in rows]
 
 
+@app.get("/analytics/top-products")
+def top_products(limit: int = Query(10, ge=1, le=50), client: Client = DB):
+    return _ranked_products(client, limit, best=True)
+
+
+@app.get("/analytics/worst-products")
+def worst_products(limit: int = Query(10, ge=1, le=50), client: Client = DB):
+    return _ranked_products(client, limit, best=False)
+
+
 @app.get("/analytics/pipeline-metrics")
-def pipeline_metrics(limit: int = Query(50, ge=1, le=200)):
-    client = get_client()
+def pipeline_metrics(limit: int = Query(50, ge=1, le=200), client: Client = DB):
     try:
         rows = client.execute(
             """
@@ -221,10 +195,9 @@ def pipeline_metrics(limit: int = Query(50, ge=1, le=200)):
 
 
 @app.get("/analytics/kmeans-metrics")
-def kmeans_metrics(limit: int = Query(50, ge=1, le=200)):
+def kmeans_metrics(limit: int = Query(50, ge=1, le=200), client: Client = DB):
     """Temps de chaque run du DAG kmeans_pipeline : embeddings, clustering
     (UMAP + HDBSCAN, ou K-Means pour les anciens runs) et LLM."""
-    client = get_client()
     try:
         rows = client.execute(
             """
@@ -258,8 +231,7 @@ def kmeans_metrics(limit: int = Query(50, ge=1, le=200)):
 
 
 @app.get("/analytics/language-distribution")
-def language_distribution(limit: int = Query(3, ge=1, le=10)):
-    client = get_client()
+def language_distribution(limit: int = Query(3, ge=1, le=10), client: Client = DB):
     rows = client.execute(
         """
         SELECT langue, count() AS cnt
@@ -278,8 +250,7 @@ def language_distribution(limit: int = Query(3, ge=1, le=10)):
 
 
 @app.get("/analytics/distribution")
-def sentiment_distribution(asin: Optional[str] = None):
-    client = get_client()
+def sentiment_distribution(asin: Optional[str] = None, client: Client = DB):
     where = "WHERE overall_predict > 0" + (" AND asin = %(asin)s" if asin else "")
     params = {"asin": asin} if asin else {}
     rows = client.execute(
@@ -289,11 +260,10 @@ def sentiment_distribution(asin: Optional[str] = None):
     return [{"star": r[0], "count": r[1]} for r in rows]
 
 
-# ─── Dashboard Data Science ───────────────────────────────────────────────────
+# ─── Monitoring et clusters ───────────────────────────────────────────────────
 
 @app.get("/datascience/overall-comparison")
-def overall_comparison():
-    client = get_client()
+def overall_comparison(client: Client = DB):
     actual = client.execute(
         "SELECT toInt8(overall) AS star, count() FROM reviews_cleaned GROUP BY star ORDER BY star ASC"
     )
@@ -305,8 +275,7 @@ def overall_comparison():
 
 
 @app.get("/datascience/prediction-stats")
-def prediction_stats():
-    client = get_client()
+def prediction_stats(client: Client = DB):
     rows = client.execute("""
         SELECT
             -- Juste = exactement la note donnée ; la RMSE mesure la taille des écarts
@@ -329,8 +298,7 @@ def prediction_stats():
 
 
 @app.get("/datascience/cluster-descriptions")
-def cluster_descriptions():
-    client = get_client()
+def cluster_descriptions(client: Client = DB):
     try:
         rows = client.execute(
             "SELECT cluster_id, description FROM cluster_descriptions ORDER BY cluster_id ASC"
@@ -341,8 +309,7 @@ def cluster_descriptions():
 
 
 @app.get("/datascience/cluster-keywords")
-def cluster_keywords():
-    client = get_client()
+def cluster_keywords(client: Client = DB):
     try:
         rows = client.execute("""
             SELECT cluster_id, word, score
@@ -361,10 +328,9 @@ def cluster_keywords():
 
 
 @app.get("/datascience/clusters")
-def cluster_viz():
+def cluster_viz(client: Client = DB):
     # Coordonnées 3D calculées par le DAG kmeans_pipeline (UMAP des embeddings,
     # table cluster_points réécrite à chaque run). Onglet Analyse : note prédite seulement.
-    client = get_client()
     try:
         rows = client.execute(
             "SELECT x, y, z, cluster, overall_predict, asin, text FROM cluster_points"

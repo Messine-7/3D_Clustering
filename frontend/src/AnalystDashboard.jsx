@@ -1,7 +1,7 @@
 import { useState, useMemo } from 'react'
 import {
   LineChart, Line, Bar, BarChart, PieChart, Pie, Cell, Treemap,
-  XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
+  XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
 } from 'recharts'
 import ClusterMap, { clusterName, colorOf } from './ClusterMap'
 import { C, SERIES, STEEL_RAMP, GRID, AXIS, TT, FONT } from './theme'

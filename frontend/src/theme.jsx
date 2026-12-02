@@ -38,7 +38,6 @@ export const CLUSTER_SERIES = [
 export const STEEL_RAMP = ['#C9D3DD', '#A3B5C7', '#7C93AC', '#4F6D8C', '#344B63']
 
 export const FONT = '"Geist", "Inter", system-ui, sans-serif'
-export const MONO = '"Geist Mono", ui-monospace, monospace'
 
 // Habillage commun des graphiques Recharts : grille et axes en retrait
 export const GRID = { stroke: C.creux, strokeDasharray: '0', vertical: false }
