@@ -303,9 +303,14 @@ def run_kmeans(**_context):
                     continue
                 size = len(members)
                 share = size / len(rows) * 100
-                avg_real = sum(r[3] for r in members) / size
-                pct_low = sum(1 for r in members if r[3] <= 2) / size * 100
-                pct_high = sum(1 for r in members if r[3] >= 4) / size * 100
+                # Note prédite par BERT uniquement, calculée comme dans le panneau du
+                # dashboard (avis prédits seulement) : le texte du LLM et le panneau
+                # affichent la même note.
+                predicted = [r for r in members if r[4] and r[4] > 0]
+                n_pred = len(predicted) or 1
+                avg_pred = sum(r[4] for r in predicted) / n_pred
+                pct_low = sum(1 for r in predicted if r[4] <= 2) / n_pred * 100
+                pct_high = sum(1 for r in predicted if r[4] >= 4) / n_pred * 100
 
                 own_keywords = ", ".join(keywords_by_cluster.get(cid, [])) or "aucun"
                 other_keywords = "\n".join(
@@ -313,8 +318,9 @@ def run_kmeans(**_context):
                     for ocid, words in sorted(keywords_by_cluster.items()) if ocid != cid
                 ) or "- aucun autre cluster"
 
-                sample = random.sample(members, min(10, size))
-                formatted = "\n".join(f'- [{int(r[3])}★] "{r[2][:300]}"' for r in sample)
+                pool = predicted or members
+                sample = random.sample(pool, min(10, len(pool)))
+                formatted = "\n".join(f'- [{int(r[4] or 0)}★] "{r[2][:300]}"' for r in sample)
 
                 prompt = (
                     "Tu es analyste data. Un clustering sémantique (embeddings, UMAP, HDBSCAN) "
@@ -322,11 +328,11 @@ def run_kmeans(**_context):
                     "(catégorie téléphones et accessoires). Voici l'un des groupes.\n\n"
                     f"Cluster {cid} : {size} avis sur {len(rows)} ({share:.0f} %)\n"
                     f"Mots-clés distinctifs : {own_keywords}\n"
-                    f"Note moyenne donnée par les clients : {avg_real:.2f}/5 "
+                    f"Note moyenne : {avg_pred:.1f}/5 "
                     f"({pct_low:.0f} % de 1-2★, {pct_high:.0f} % de 4-5★)\n"
                     "\n"
                     f"Mots-clés des autres clusters, pour comparer :\n{other_keywords}\n\n"
-                    f"{len(sample)} avis tirés au hasard (note donnée entre crochets) :\n{formatted}\n\n"
+                    f"{len(sample)} avis tirés au hasard (note entre crochets) :\n{formatted}\n\n"
                     "Réponds en français, en texte brut sans markdown, en deux paragraphes "
                     "de 2 à 3 phrases chacun, 110 mots au total au plus. Commence le premier "
                     "paragraphe par « Synthèse : » et le second par « Avis : ».\n"
@@ -334,7 +340,8 @@ def run_kmeans(**_context):
                     "Avis : le sentiment analysé (ce qui plaît, ce qui déçoit, l'intensité des "
                     "émotions exprimées), puis une ou deux pistes d'amélioration concrètes pour "
                     "la marque ou le vendeur, tirées des irritants cités dans les avis.\n"
-                    "Ne parle pas de modèle de prédiction ni de note prédite. "
+                    "Ne parle pas de modèle de prédiction ni de note prédite. Si tu cites la "
+                    f"note moyenne, écris exactement {avg_pred:.1f}/5. "
                     "Appuie-toi sur les chiffres et les avis fournis, n'invente rien."
                 )
                 try:

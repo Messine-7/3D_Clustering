@@ -1,10 +1,10 @@
 import { useState, useMemo } from 'react'
 import {
-  LineChart, Line, Bar, BarChart, PieChart, Pie, Cell,
+  LineChart, Line, Bar, BarChart, PieChart, Pie, Cell, Treemap,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts'
 import ClusterMap, { clusterName, colorOf } from './ClusterMap'
-import { C, SERIES, STEEL_RAMP, GRID, AXIS, TT } from './theme'
+import { C, SERIES, STEEL_RAMP, GRID, AXIS, TT, FONT } from './theme'
 import useFetchShared from './useFetch'
 
 // En cas d'échec sans données déjà affichées : liste vide (message « aucune donnée »)
@@ -41,6 +41,80 @@ function Donut({ data, dataKey, nameKey, colors, height = 200, tooltip }) {
   )
 }
 
+// ── Treemap des mauvaises notes par cluster ──────────────────────────────────
+// Surface d'une tuile = part d'avis à 1-2★ (prédits) dans SON cluster ; teinte de la
+// rampe acier, du clair (peu de mauvaises notes) au foncé (beaucoup).
+function BadTile(props) {
+  const { x, y, width, height, name, pct, bad, n, cluster, maxPct, onPick, selectedCluster } = props
+  const selected = selectedCluster === cluster
+  if (!(width > 0 && height > 0) || pct === undefined) return null
+  const t = maxPct > 0 ? pct / maxPct : 0
+  const idx = Math.min(STEEL_RAMP.length - 1, Math.floor(t * STEEL_RAMP.length))
+  const dark = idx >= 3
+  const showText = width > 70 && height > 38
+  return (
+    <g style={{ cursor: 'pointer' }} onClick={() => onPick(cluster)}>
+      <rect
+        x={x + 2} y={y + 2} width={Math.max(0, width - 4)} height={Math.max(0, height - 4)} rx={8}
+        fill={STEEL_RAMP[idx]}
+        stroke={selected ? C.encre : 'none'} strokeWidth={selected ? 2 : 0}
+      />
+      {showText && (
+        <>
+          <text x={x + 12} y={y + 24} fill={dark ? '#FFFFFF' : C.encre}
+                style={{ font: `700 14px ${FONT}` }}>{name}</text>
+          <text x={x + 12} y={y + 42} fill={dark ? 'rgba(255,255,255,0.85)' : C.texte2}
+                style={{ font: `500 12px ${FONT}` }}>
+            {pct.toLocaleString('fr-FR', { maximumFractionDigits: 1 })} % · {bad} / {n} avis
+          </text>
+        </>
+      )}
+    </g>
+  )
+}
+
+function BadClustersTreemap({ points, keywords, selected, onPick }) {
+  const data = useMemo(() => {
+    const acc = {}
+    points.forEach(p => {
+      if (!(p.overall_predict > 0)) return
+      const a = (acc[p.cluster] ??= { n: 0, bad: 0 })
+      a.n += 1
+      if (p.overall_predict <= 2) a.bad += 1
+    })
+    return Object.entries(acc)
+      .map(([c, a]) => ({
+        cluster: Number(c),
+        name: clusterName(keywords, c),
+        n: a.n,
+        bad: a.bad,
+        pct: (a.bad / a.n) * 100,
+      }))
+      .filter(d => d.bad > 0)
+      .sort((a, b) => b.pct - a.pct)
+  }, [points, keywords])
+  if (!data.length) return <div className="empty">Aucun avis à 1-2★ pour l'instant</div>
+  const maxPct = data[0].pct
+  return (
+    <ResponsiveContainer width="100%" height={320}>
+      <Treemap
+        data={data}
+        dataKey="pct"
+        isAnimationActive={false}
+        content={<BadTile maxPct={maxPct} onPick={onPick} selectedCluster={selected} />}
+      >
+        <Tooltip
+          {...TT}
+          formatter={(v, _n, item) => [
+            `${v.toLocaleString('fr-FR', { maximumFractionDigits: 1 })} % (${item?.payload?.bad ?? '?'} / ${item?.payload?.n ?? '?'} avis)`,
+            'Avis à 1-2★',
+          ]}
+        />
+      </Treemap>
+    </ResponsiveContainer>
+  )
+}
+
 function LegendList({ items }) {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 16 }}>
@@ -61,7 +135,6 @@ export default function AnalystDashboard() {
 
   const topProducts   = useFetch('/analytics/top-products?limit=50')
   const worstProducts = useFetch('/analytics/worst-products?limit=10')
-  const haters        = useFetch('/analytics/haters')
   const curve         = useFetch(asin ? `/analytics/sentiment-curve?asin=${encodeURIComponent(asin)}` : '/analytics/sentiment-curve')
   const distribution  = useFetch(asin ? `/analytics/distribution?asin=${encodeURIComponent(asin)}` : '/analytics/distribution')
   const langDist      = useFetch('/analytics/language-distribution?limit=3')
@@ -222,45 +295,19 @@ export default function AnalystDashboard() {
         </div>
       </div>
 
+      {/* ── Clusters où les mauvaises notes pèsent le plus (part de leur propre cluster) ── */}
       <div className="card">
-        <div className="card-title">Profils de haters potentiels</div>
-        <div className="card-sub">Au moins 2 avis et une note moyenne prédite de 2,5 ou moins</div>
-        {!haters
+        <div className="card-title">Clusters les plus mal notés</div>
+        <div className="card-sub">Part des avis notés 1 ou 2★ par BERT dans chaque cluster · surface et teinte proportionnelles · clic pour ouvrir le cluster</div>
+        {!clustered
           ? <div className="spinner">Chargement…</div>
-          : haters.length === 0
-            ? <div className="empty">Aucun profil détecté pour l'instant</div>
-            : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Reviewer ID</th>
-                  <th>Nb d'avis</th>
-                  <th>Note moyenne prédite</th>
-                  <th>Profil</th>
-                </tr>
-              </thead>
-              <tbody>
-                {haters.map((h, i) => (
-                  <tr key={i}>
-                    <td className="mono">{h.reviewerID}</td>
-                    <td>{h.review_count}</td>
-                    <td>
-                      <span style={{ letterSpacing: 1 }}>{'★'.repeat(Math.max(1, Math.round(h.avg_predict)))}</span>
-                      <span style={{ color: C.texte2, marginLeft: 8 }}>{h.avg_predict}</span>
-                    </td>
-                    <td>
-                      {h.avg_predict <= 1.5
-                        ? <span className="badge lvl-3">Hater confirmé</span>
-                        : h.avg_predict <= 2.0
-                          ? <span className="badge lvl-2">Critique sévère</span>
-                          : <span className="badge lvl-1">Cohérent</span>}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          : (
+          <BadClustersTreemap
+            points={clustered}
+            keywords={clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}}
+            selected={selectedCluster}
+            onPick={c => setSelectedCluster(selectedCluster === c ? null : c)}
+          />
         )}
       </div>
     </div>

@@ -189,32 +189,6 @@ def worst_products(limit: int = Query(10, ge=1, le=50)):
     return [{"asin": r[0], "avg_rating": r[1], "review_count": r[2]} for r in rows]
 
 
-@app.get("/analytics/haters")
-def hater_profiles(
-    min_reviews: int = Query(2, ge=1),
-    max_avg: float = Query(2.5, ge=1.0, le=5.0),
-):
-    client = get_client()
-    rows = client.execute(
-        """
-        SELECT reviewerID,
-               count()                        AS cnt,
-               round(avg(overall_predict), 2) AS avg_predict
-        FROM reviews_cleaned
-        WHERE overall_predict > 0
-        GROUP BY reviewerID
-        HAVING cnt >= %(min_reviews)s AND avg_predict <= %(max_avg)s
-        ORDER BY avg_predict ASC
-        LIMIT 25
-        """,
-        {"min_reviews": min_reviews, "max_avg": max_avg},
-    )
-    return [
-        {"reviewerID": r[0], "review_count": r[1], "avg_predict": r[2]}
-        for r in rows
-    ]
-
-
 @app.get("/analytics/pipeline-metrics")
 def pipeline_metrics(limit: int = Query(50, ge=1, le=200)):
     client = get_client()

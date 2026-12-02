@@ -78,6 +78,7 @@ export default function MonitoringDashboard() {
   // Le 1er run d'inférence est ignoré (démarrage à froid du modèle)
   const metricsDisplay = metrics ? metrics.slice(1) : []
   const lastRun = metricsDisplay.at(-1)
+  const batchSize = metricsDisplay.length ? Math.max(...metricsDisplay.map(r => r.batch_size)) : null
   const avgBert = metricsDisplay.length
     ? Math.round(metricsDisplay.reduce((s, r) => s + r.t_bert_ms, 0) / metricsDisplay.length)
     : null
@@ -222,7 +223,8 @@ export default function MonitoringDashboard() {
             {lastRun && <>
               <Stat label="BERT moyen / run" value={avgBert} unit="ms" />
               <Stat label="BERT moyen / avis" value={avgBertPerReview} unit="ms" />
-              <Stat label="Batch" value={lastRun.batch_size} unit="avis" />
+              {/* Taille de lot configurée : le dernier run peut ne traiter que le reste de la file */}
+              <Stat label="Lot / run" value={batchSize} unit="avis" />
             </>}
             {avgLlmS !== null && <>
               <Stat label={`LLM${llmModel ? ` ${llmModel}` : ''} / run`} value={avgLlmS.toFixed(0)} unit="s" />
