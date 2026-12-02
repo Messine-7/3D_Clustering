@@ -10,17 +10,33 @@ Un clustering de texte présenté en nuage de points 2D est dur à interpréter 
 
 En parallèle, chaque avis est noté de 1 à 5 étoiles par un modèle BERT de sentiment, pour comparer **ce que disent les clients** à **la note qu'ils donnent**.
 
+Tout tourne en local : BERT et le modèle d'embeddings sur le GPU (onnxruntime CUDA), le LLM sur le GPU via Ollama.
+
+## Captures
+
+![Vue 3D des clusters d'avis](docs/screenshots/topic-modeling-3d.png)
+
+*Topic modeling 3D : 10 clusters trouvés par HDBSCAN sur 5 000 avis, chacun titré par son mot dominant.*
+
+![Panneau d'un cluster : nuage de mots, synthèse et avis du LLM](docs/screenshots/cluster-panel.png)
+
+*Un clic sur un cluster : nuage de mots distinctifs, puis la synthèse et l'avis d'analyste rédigés par le LLM.*
+
+![Distribution des notes, langues et clusters les plus mal notés](docs/screenshots/distribution-treemap.png)
+
+*Distribution des notes, langues, et treemap des clusters selon leur part d'avis notés 1 ou 2★.*
+
 ## Fonctionnalités
 
 **Tableau de bord Data Analyst**
 - Évolution mensuelle de la note donnée et de la note prédite
 - Produits les mieux et les moins bien notés, distribution des notes, filtre par produit
-- Profils de clients systématiquement négatifs, avec l'écart entre leur note et le ton de leurs avis
+- Clusters les plus mal notés : treemap de la part d'avis à 1-2★ (prédits) dans chaque cluster
 - Répartition des langues
 - Clusters en 3D en tête de page ; un clic sur un cluster ouvre son nuage de mots et l'analyse du LLM
 
 **Tableau de bord Monitoring**
-- Note réelle vs note prédite par BERT : par étoile, dans le temps, accuracy et RMSE
+- Note réelle vs note prédite par BERT : par étoile, dans le temps, part de notes exactes et RMSE
 - Temps de chaque étape du pipeline (fetch → détection de langue → BERT → insert)
 
 ## Architecture
@@ -58,7 +74,7 @@ flowchart LR
 ## Pipelines
 
 ### `reviews_pipeline` — enrichissement en micro-lots
-Toutes les 2 minutes, prend les 10 avis les plus anciens pas encore traités et :
+Toutes les 2 minutes, prend les 250 avis les plus anciens pas encore traités et :
 - calcule le **ratio d'utilité** (votes utiles / votes totaux) ;
 - **détecte la langue** (`langdetect`) ;
 - **prédit la note** avec BERT, en appelant le service d'inférence ONNX (`POST /predict`). Le modèle y est chargé une seule fois au démarrage au lieu d'être rechargé à chaque exécution. Le titre de l'avis est répété devant le texte pour peser plus qu'un texte long et bruité ;
@@ -71,13 +87,14 @@ Toutes les 10 minutes, la méthode embeddings + UMAP + HDBSCAN (celle de BERTopi
 - regroupe avec **HDBSCAN** : le nombre de clusters est trouvé seul, et les avis isolés restent hors cluster (bruit) au lieu d'être forcés dans un fourre-tout ;
 - extrait les **mots distinctifs** de chaque cluster : score p(mot | cluster) × log(p(mot | cluster) / p(mot | autres)). Un mot présent partout (« phone », « great ») a un score nul, sans liste de mots à maintenir ;
 - calcule une projection **UMAP 3D** pour la vue (`cluster_points`) ;
-- envoie au LLM, pour chaque cluster : taille, mots-clés (et ceux des autres clusters pour comparer), note moyenne donnée et prédite, part d'avis négatifs et positifs, 10 avis tirés au hasard. Le LLM répond par une synthèse et un avis d'analyste ;
+- envoie au LLM, pour chaque cluster : taille, mots-clés (et ceux des autres clusters pour comparer), note moyenne prédite par BERT (la même que dans le tableau de bord), part d'avis négatifs et positifs, 10 avis tirés au hasard. Le LLM répond par une synthèse et un avis d'analyste ;
 - met à jour le cluster de chaque avis.
 
 ## Démarrage
 
 ### Prérequis
 - Docker et Docker Compose (testé sous WSL 2)
+- Un GPU NVIDIA avec le [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/) pour le service d'inférence. Sans GPU : retirer le bloc `deploy` du service `inference` dans `docker-compose.yml`, le service bascule seul sur le CPU.
 - Python 3.10+ sur l'hôte, pour le script de chargement
 - [Ollama](https://ollama.com) avec un modèle, par exemple `ollama pull gemma4:12b`. Optionnel : sans LLM, le clustering tourne sans les analyses.
 
@@ -129,7 +146,7 @@ Avec Gemma 4, l'appel envoie `reasoning_effort: "none"` : sans ce réglage, le m
 |---|---|
 | `GET /reviews`, `/reviews/{reviewer_id}` | Avis bruts, filtres par produit et par note |
 | `GET /products/stats`, `/products/{asin}/stats` | Statistiques par produit |
-| `GET /analytics/*` | Courbe de sentiment, meilleurs et pires produits, profils négatifs, langues, distribution, métriques du pipeline |
+| `GET /analytics/*` | Courbe de sentiment, meilleurs et pires produits, langues, distribution, métriques du pipeline |
 | `GET /datascience/*` | Réel vs prédit, accuracy et RMSE, mots-clés et analyses des clusters, points 3D |
 
 ## Structure
@@ -145,8 +162,9 @@ data_source/    notebook d'exploration (données non versionnées)
 ```
 
 ## Limites et suites possibles
-- **Débit** : 10 avis toutes les 2 minutes, c'est volontairement un flux simulé. Il faudrait environ 27 jours pour traiter tout le jeu de données. Un lot de rattrapage plus gros accélérerait le démarrage.
+- **Débit** : 250 avis toutes les 2 minutes, c'est volontairement un flux simulé. Il faudrait environ 26 heures pour traiter tout le jeu de données.
 - **Service d'inférence ONNX** (`inference/`) : le modèle est exporté en ONNX à la première étape du `docker build` (qui télécharge le modèle, environ 700 Mo, depuis Hugging Face) ; l'image finale ne contient pas PyTorch. Une quantification int8 (`onnxruntime.quantization.quantize_dynamic`) pourrait encore diviser le temps d'inférence par deux environ, au prix d'une légère perte de précision.
+- **UMAP et HDBSCAN** tournent sur le CPU (umap-learn, scikit-learn). Les passer sur le GPU demanderait RAPIDS cuML, une image de plusieurs Go.
 - **Clustering** : il est recalculé sur tous les avis à chaque passage, de même que sa projection 3D (table `cluster_points`). C'est adapté à une démonstration, pas à des millions d'avis.
 - **Sécurité** : les identifiants par défaut (Airflow, ClickHouse sans mot de passe) sont prévus pour un usage local uniquement ; les ports sont publiés sur `127.0.0.1`.
 

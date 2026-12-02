@@ -1,6 +1,8 @@
 fastapi==0.115.5
 uvicorn[standard]==0.32.1
-onnxruntime==1.18.1
+# onnxruntime GPU (CUDA 12) ; les bibliothèques CUDA et cuDNN viennent en paquets pip,
+# pas besoin d'image CUDA. Bascule seule sur le CPU si aucun GPU n'est visible.
+onnxruntime-gpu[cuda,cudnn]==1.22.0
 transformers==4.40.0
 numpy==1.26.4
 # Réduction de dimension pour le clustering et la vue 3D (numba compatible numpy 1.26)

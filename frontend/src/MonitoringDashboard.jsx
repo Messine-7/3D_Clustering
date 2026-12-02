@@ -164,7 +164,7 @@ export default function MonitoringDashboard() {
 
         <div className="card">
           <div className="card-title">Prédictions justes</div>
-          <div className="card-sub">Note prédite à 1 étoile près de la note donnée</div>
+          <div className="card-sub">Note prédite identique à la note donnée</div>
           {!predStats
             ? <div className="spinner">Chargement…</div>
             : donutTotal === 0

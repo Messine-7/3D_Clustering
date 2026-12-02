@@ -63,6 +63,18 @@ services:
     container_name: amazon_inference
     ports:
       - "127.0.0.1:8001:8001"
+    environment:
+      BATCH_SIZE: "32"        # avis par passage dans le modèle (GPU)
+      # USE_GPU: "0"          # décommenter pour forcer le CPU
+    # GPU NVIDIA pour BERT et les embeddings (NVIDIA Container Toolkit requis) ;
+    # sans GPU, retirer ce bloc : le service bascule seul sur le CPU.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8001/health')"]
       interval: 5s

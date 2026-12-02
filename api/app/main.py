@@ -309,10 +309,9 @@ def prediction_stats():
     client = get_client()
     rows = client.execute("""
         SELECT
-            -- Juste à 1 étoile près : confondre 4 et 5 étoiles est une petite erreur,
-            -- confondre 1 et 5 en est une grosse (la RMSE mesure la taille des écarts)
-            countIf(abs(toInt8(overall) - toInt8(overall_predict)) <= 1) AS correct,
-            countIf(abs(toInt8(overall) - toInt8(overall_predict)) > 1) AS wrong,
+            -- Juste = exactement la note donnée ; la RMSE mesure la taille des écarts
+            countIf(toInt8(overall) = toInt8(overall_predict))  AS correct,
+            countIf(toInt8(overall) != toInt8(overall_predict)) AS wrong,
             round(sqrt(avg(pow(overall - overall_predict, 2))), 3) AS rmse
         FROM reviews_cleaned
         WHERE overall_predict > 0

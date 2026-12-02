@@ -7,6 +7,9 @@ exécutés avec onnxruntime, sans PyTorch :
 - /embed   : vecteur de sens de chaque avis (paraphrase-multilingual-MiniLM-L12-v2,
   voir export_embedding.py) ; appelé par le DAG kmeans_pipeline ;
 - /umap    : réduction de dimension UMAP des embeddings (clustering et vue 3D).
+
+BERT et l'embedder tournent sur le GPU (CUDAExecutionProvider) quand il est visible,
+sinon sur le CPU. UMAP reste sur le CPU (umap-learn).
 """
 import json
 import logging
@@ -35,6 +38,26 @@ MAX_LENGTH = 512  # limite de BERT, en tokens
 model: dict = {}
 embedder: dict = {}
 
+# GPU si disponible : charge les bibliothèques CUDA / cuDNN installées par pip, puis
+# vérifie que le provider CUDA est bien proposé. USE_GPU=0 force le CPU.
+USE_GPU = os.getenv("USE_GPU", "1") != "0"
+if USE_GPU and hasattr(ort, "preload_dlls"):
+    try:
+        ort.preload_dlls()
+    except Exception as e:  # pas de GPU ou bibliothèques absentes : on reste sur le CPU
+        log.warning("Bibliothèques CUDA non chargées : %s", e)
+PROVIDERS = (
+    ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    if USE_GPU and "CUDAExecutionProvider" in ort.get_available_providers()
+    else ["CPUExecutionProvider"]
+)
+
+
+def _session(path: Path) -> ort.InferenceSession:
+    s = ort.InferenceSession(str(path), providers=PROVIDERS)
+    log.info("%s chargé sur %s", path.parent.name, s.get_providers()[0])
+    return s
+
 
 def _softmax(logits: np.ndarray) -> np.ndarray:
     e = np.exp(logits - logits.max(axis=1, keepdims=True))
@@ -45,7 +68,7 @@ def _softmax(logits: np.ndarray) -> np.ndarray:
 async def lifespan(app: FastAPI):
     log.info("Chargement du modèle ONNX depuis %s", MODEL_DIR)
     t0 = time.perf_counter()
-    session = ort.InferenceSession(str(MODEL_DIR / "model.onnx"), providers=["CPUExecutionProvider"])
+    session = _session(MODEL_DIR / "model.onnx")
     config = json.loads((MODEL_DIR / "config.json").read_text(encoding="utf-8"))
     model.update(
         session=session,
@@ -58,7 +81,7 @@ async def lifespan(app: FastAPI):
 
     if (EMB_DIR / "model.onnx").exists():
         t0 = time.perf_counter()
-        session = ort.InferenceSession(str(EMB_DIR / "model.onnx"), providers=["CPUExecutionProvider"])
+        session = _session(EMB_DIR / "model.onnx")
         embedder.update(
             session=session,
             tokenizer=AutoTokenizer.from_pretrained(EMB_DIR),
@@ -192,4 +215,7 @@ def health():
         "status": "ok",
         "model_loaded": bool(model),
         "embedding_model": embedder.get("name"),
+        # Provider réellement utilisé par chaque modèle (CUDAExecutionProvider = GPU)
+        "sentiment_device": model["session"].get_providers()[0] if model else None,
+        "embedding_device": embedder["session"].get_providers()[0] if embedder else None,
     }
