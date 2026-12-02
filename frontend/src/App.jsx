@@ -14,7 +14,7 @@ export default function App() {
       <header>
         <div className="brand">
           <h1>Amazon Reviews Analytics</h1>
-          <p>Avis clients · téléphones et accessoires · BERT, K-Means et LLM</p>
+          <p>Avis clients · téléphones et accessoires</p>
         </div>
         <nav className="tabs" role="tablist">
           {TABS.map(t => (

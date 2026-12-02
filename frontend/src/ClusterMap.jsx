@@ -70,7 +70,7 @@ function layoutWords(words) {
 //   dans UN seul objet LineSegments ;
 // - rendu à la demande quand la scène est immobile ; rotation lente au repos ;
 // - axes normalisés, puis clusters séparés les uns des autres sans chevauchement.
-const HEIGHT = 560
+const HEIGHT = 680           // hauteur totale ; le titre et les étiquettes sont posés devant, en haut
 const RADIUS = 6             // demi-étendue de la scène, en unités monde
 const SEP_MARGIN = 1.1       // espace entre deux clusters, en multiple de la somme de leurs rayons
 const CLUSTER_SCALE = 0.25   // rayon d'un cluster = CLUSTER_SCALE × racine cubique de son nombre d'avis
@@ -81,6 +81,8 @@ const FOV = 50
 const AUTO_ROTATE_SPEED = 0.3   // ≈ un tour en 3 min 20
 const RESUME_AFTER_MS = 2500    // reprise de la rotation après une manipulation
 const LABEL_FONT = `600 13px ${FONT}`
+const PANEL_SPACE = 360         // largeur du panneau de cluster (340) + sa marge droite (20)
+const LABEL_EASE = 6           // vitesse de glissement des titres (plus bas = plus doux)
 
 // Graphe des 3 plus proches voisins : chaque bulle est reliée par 3 branches aux
 // bulles les plus proches de son cluster (une arête partagée n'est tracée qu'une fois).
@@ -308,12 +310,60 @@ function textWidth(t) {
   return measureCtx.measureText(t).width
 }
 
-function LabelLayout({ layout, names, labelRefs, panelOpen }) {
+// Décale le rendu vers le bas de la moitié du bandeau posé en haut (titre + étiquettes) :
+// le nuage reste centré dans la zone libre, sans réduire le champ ni la taille du canvas.
+// Quand le panneau du cluster est ouvert, le rendu glisse aussi vers la gauche de la
+// moitié de la largeur du panneau : le nuage reste centré dans l'espace visible.
+function ViewShift({ top, right }) {
+  const cur = useRef({ x: 0, y: -top / 2 })
+  const { invalidate } = useThree()
+  useEffect(() => { invalidate() }, [top, right, invalidate])
+  useFrame(({ camera, size }, delta) => {
+    const tx = right / 2, ty = -top / 2
+    const k = 1 - Math.exp(-Math.min(delta, 0.1) * 8)
+    const c = cur.current
+    c.x += (tx - c.x) * k
+    c.y += (ty - c.y) * k
+    if (Math.abs(tx - c.x) < 0.5) c.x = tx
+    if (Math.abs(ty - c.y) < 0.5) c.y = ty
+    camera.setViewOffset(size.width, size.height, c.x, c.y, size.width, size.height)
+    camera.updateProjectionMatrix()
+    if (c.x !== tx || c.y !== ty) invalidate()
+  })
+  return null
+}
+
+// Double-clic : la cible de l'orbite revient en douceur au centre du nuage, et la
+// caméra reprend sa distance d'origine (l'angle de vue courant est conservé).
+const HOME_DISTANCE = 15
+function Recenter({ trigger }) {
+  const { camera, controls, invalidate } = useThree()
+  const active = useRef(false)
+  useEffect(() => { if (trigger > 0) { active.current = true; invalidate() } }, [trigger, invalidate])
+  const dir = useMemo(() => new THREE.Vector3(), [])
+  const goal = useMemo(() => new THREE.Vector3(), [])
+  useFrame((_, delta) => {
+    if (!active.current || !controls) return
+    const k = 1 - Math.exp(-Math.min(delta, 0.1) * 6)
+    dir.subVectors(camera.position, controls.target).normalize()
+    controls.target.lerp(goal.set(0, 0, 0), k)
+    const dist = camera.position.distanceTo(controls.target)
+    camera.position.copy(controls.target).addScaledVector(dir, dist + (HOME_DISTANCE - dist) * k)
+    controls.update()
+    if (controls.target.length() < 0.01 && Math.abs(dist - HOME_DISTANCE) < 0.01) active.current = false
+    else invalidate()
+  })
+  return null
+}
+
+function LabelLayout({ layout, names, labelRefs, panelOpen, panelTop, reservedTop }) {
   const memo = useRef({})            // dernier placement retenu, pour la stabilité
   const v = useMemo(() => new THREE.Vector3(), [])
 
-  useFrame(({ camera, size }) => {
+  useFrame(({ camera, size, invalidate }, delta) => {
     const W = size.width, H = size.height
+    const k = 1 - Math.exp(-Math.min(delta, 0.1) * LABEL_EASE)   // facteur de lissage, indépendant du framerate
+    let moving = false
     const toScreen = p => {
       v.set(p[0], p[1], p[2]).project(camera)
       return [(v.x + 1) / 2 * W, (1 - v.y) / 2 * H]
@@ -344,7 +394,8 @@ function LabelLayout({ layout, names, labelRefs, panelOpen }) {
       return false
     }
 
-    const boxes = panelOpen ? [[W - 380, 0, W, H]] : []
+    const boxes = [[0, 0, W, reservedTop]]               // bandeau titre + étiquettes
+    if (panelOpen) boxes.push([W - 380, panelTop, W, H])
     const hitsBox = (x0, y0, x1, y1) => boxes.some(b => x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1])
 
     const g = toScreen([0, 0, 0])
@@ -371,17 +422,32 @@ function LabelLayout({ layout, names, labelRefs, panelOpen }) {
         return { ex, ey, ux, qx, box: [x0, y0, x1, y1] }
       }
 
-      // Diagonale la plus courte possible : on part tout près du centre et on
+      const L_MIN = 14, L_STEP = 4, L_MAX = Math.max(rs * 2.5, 120) + 60
+      const prev = memo.current[cl.cluster]
+      let best = null
+
+      // Hystérésis : tant que le placement précédent (diagonale + longueur) reste
+      // libre, on le garde. On ne raccourcit que d'un pas par image, et une nouvelle
+      // recherche n'a lieu que si l'ancien placement entre en conflit.
+      if (prev?.q) {
+        const kept = tryPlace(prev.q[0], prev.q[1], prev.L)
+        if (kept) {
+          const shorter = prev.L - L_STEP >= L_MIN && tryPlace(prev.q[0], prev.q[1], prev.L - L_STEP)
+          best = shorter ? { ...shorter, q: prev.q, L: prev.L - L_STEP } : { ...kept, q: prev.q, L: prev.L }
+        }
+      }
+
+      // Sinon, diagonale la plus courte possible : on part tout près du centre et on
       // allonge par petits pas ; à chaque longueur, les 4 diagonales sont testées
       // (celle de l'image précédente en premier, pour éviter que le titre saute).
-      const prevQ = memo.current[cl.cluster]
-      const order = prevQ ? [prevQ, ...quads.filter(q => q[0] !== prevQ[0] || q[1] !== prevQ[1])] : quads
-      const L_MIN = 14, L_STEP = 4, L_MAX = Math.max(rs * 2.5, 120) + 60
-      let best = null
-      for (let L = L_MIN; L <= L_MAX && !best; L += L_STEP) {
-        for (const q of order) {
-          const r = tryPlace(q[0], q[1], L)
-          if (r) { best = { ...r, key: q }; break }
+      if (!best) {
+        const pq = prev?.q
+        const order = pq ? [pq, ...quads.filter(q => q[0] !== pq[0] || q[1] !== pq[1])] : quads
+        for (let L = L_MIN; L <= L_MAX && !best; L += L_STEP) {
+          for (const q of order) {
+            const r = tryPlace(q[0], q[1], L)
+            if (r) { best = { ...r, q, L }; break }
+          }
         }
       }
       if (!best) {
@@ -390,47 +456,65 @@ function LabelLayout({ layout, names, labelRefs, panelOpen }) {
         const L = L_MAX
         const ex = Math.min(W - tw - 16, Math.max(tw + 16, c[0] + qx * L * Math.SQRT1_2))
         const ey = Math.min(H - 6, Math.max(26, c[1] + qy * L * Math.SQRT1_2))
-        best = { ex, ey, ux: ex + qx * (tw + 8), qx, box: [ex, ey - 20, ex, ey], key: null }
+        best = { ex, ey, ux: ex + qx * (tw + 8), qx, box: [ex, ey - 20, ex, ey], q: null, L }
       }
-      memo.current[cl.cluster] = best.key
       boxes.push([best.box[0] - 6, best.box[1] - 4, best.box[2] + 6, best.box[3] + 4])
 
-      refs.line.setAttribute('points', `${c[0]},${c[1]} ${best.ex},${best.ey} ${best.ux},${best.ey}`)
-      refs.text.setAttribute('x', best.qx > 0 ? best.ex + 4 : best.ex - 4)
-      refs.text.setAttribute('y', best.ey - 6)
-      refs.text.setAttribute('text-anchor', best.qx > 0 ? 'start' : 'end')
+      // Lissage : le coude (relatif au centre du cluster, pour que la flèche reste
+      // accrochée) et le côté du titre glissent vers leur cible au lieu d'y sauter.
+      const tx = best.ex - c[0], ty = best.ey - c[1]
+      const s = prev?.ox !== undefined ? prev : { ox: tx, oy: ty, side: best.qx }
+      s.ox += (tx - s.ox) * k
+      s.oy += (ty - s.oy) * k
+      s.side += (best.qx - s.side) * k
+      if (Math.abs(tx - s.ox) > 0.3 || Math.abs(ty - s.oy) > 0.3 || Math.abs(best.qx - s.side) > 0.01) moving = true
+      memo.current[cl.cluster] = { q: best.q, L: best.L, ox: s.ox, oy: s.oy, side: s.side }
+
+      const ex = c[0] + s.ox, ey = c[1] + s.oy
+      const dir = s.side >= 0 ? 1 : -1
+      const ux = ex + s.side * (tw + 8)
+      refs.line.setAttribute('points', `${c[0]},${c[1]} ${ex},${ey} ${ux},${ey}`)
+      refs.text.setAttribute('x', ex + dir * 4)
+      refs.text.setAttribute('y', ey - 6)
+      refs.text.setAttribute('text-anchor', dir > 0 ? 'start' : 'end')
+      refs.text.style.opacity = Math.min(1, Math.abs(s.side) * 1.5)   // fondu pendant un changement de côté
       refs.group.style.visibility = 'visible'
     }
+    // Rendu à la demande : on redemande des images tant que les titres glissent
+    if (moving) invalidate()
   })
   return null
 }
 
-function AutoRotateControls({ autoRotate, onStart, onEnd }) {
+function AutoRotateControls({ autoRotate }) {
   return (
     <OrbitControls
       makeDefault
       enableDamping dampingFactor={0.08}
+      // Clic gauche : rotation ; clic molette ou droit : déplacer la scène (outil main) ;
+      // le zoom reste sur la roulette.
+      mouseButtons={{ LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.PAN, RIGHT: THREE.MOUSE.PAN }}
+      screenSpacePanning
       minDistance={4} maxDistance={40}
       autoRotate={autoRotate} autoRotateSpeed={AUTO_ROTATE_SPEED}
-      onStart={onStart} onEnd={onEnd}
     />
   )
 }
 
-function WordCloudPanel({ cluster, name, words, avgPredict, nReviews, description, onClose }) {
+function WordCloudPanel({ cluster, name, words, avgPredict, nReviews, description, onClose, top = 20 }) {
   const { placed, viewBox } = useMemo(() => layoutWords(words), [words])
   const color = colorOf(cluster)
 
   return (
     <div style={{
-      position: 'absolute', top: 20, right: 20,
+      position: 'absolute', top, right: 20,
       background: C.scene,
       borderRadius: 16,
       boxShadow: 'var(--relief-2)',
       padding: '18px 20px',
       width: 340,
       maxWidth: 'calc(100% - 40px)',
-      maxHeight: 'calc(100% - 40px)',
+      maxHeight: `calc(100% - ${top + 20}px)`,
       overflowY: 'auto',
       zIndex: 10,
       animation: 'extrusion var(--duree-base) var(--courbe-matiere) both',
@@ -529,9 +613,22 @@ function PointTooltip({ point, name, pos }) {
 
 
 
-export default function ClusterMap({ points, keywords = {}, descriptions = {}, selectedCluster = null, onSelectCluster = () => {} }) {
+export default function ClusterMap({ points, keywords = {}, descriptions = {}, selectedCluster = null, onSelectCluster = () => {}, style = {}, overlay = null }) {
   const [hovered, setHovered] = useState(null)
+  // Hauteur du bandeau posé devant la scène (titre + étiquettes), mesurée en continu
+  const overlayRef = useRef(null)
+  const [overlayH, setOverlayH] = useState(0)
+  useEffect(() => {
+    const el = overlayRef.current
+    if (!el) { setOverlayH(0); return }
+    const ro = new ResizeObserver(() => setOverlayH(el.offsetHeight))
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [overlay !== null, points?.length > 0])
   const [interacting, setInteracting] = useState(false)
+  const [panning, setPanning] = useState(false)
+  const [recenter, setRecenter] = useState(0)
+  const pointerStart = useRef(null)   // position au clic, pour distinguer clic et glisser
   const [tooltipPos, setTooltipPos] = useState({ x: 0, y: 0, containerW: 0 })
   const containerRef = useRef(null)
   const labelRefs = useRef({})
@@ -560,24 +657,50 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
   )
   useEffect(() => () => clearTimeout(resumeTimer.current), [])
 
+  const overlayBox = overlay && (
+    <div ref={overlayRef} className="map-overlay">{overlay}</div>
+  )
+
   if (!points || points.length === 0) {
     return (
-      <div className="empty" style={{ height: HEIGHT, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 6 }}>
-        <strong style={{ color: C.encre }}>En attente de données clustérisées</strong>
-        Le DAG kmeans_pipeline doit avoir tourné au moins une fois.
+      <div style={{ position: 'relative', ...style }}>
+        {overlay && <div className="map-overlay" style={{ position: 'static' }}>{overlay}</div>}
+        <div className="empty" style={{ height: HEIGHT / 2, display: 'flex', flexDirection: 'column', justifyContent: 'center', gap: 6 }}>
+          <strong style={{ color: C.encre }}>En attente de données clustérisées</strong>
+          Le DAG kmeans_pipeline doit avoir tourné au moins une fois.
+        </div>
       </div>
     )
   }
 
   // Rotation lente tant que personne ne manipule ni ne survole la scène
   const autoRotate = !reducedMotion && !interacting && hovered === null
-  const onStart = () => { clearTimeout(resumeTimer.current); setInteracting(true) }
-  const onEnd = () => {
+  // Seule une vraie manipulation (glisser de plus de 4 px, ou roulette) met la rotation
+  // en pause : un simple clic sur un cluster ne l'arrête pas.
+  const pause = () => { clearTimeout(resumeTimer.current); setInteracting(true) }
+  const scheduleResume = () => {
     clearTimeout(resumeTimer.current)
     resumeTimer.current = setTimeout(() => setInteracting(false), RESUME_AFTER_MS)
   }
+  const onPointerDown = e => {
+    if (e.target.tagName !== 'CANVAS') return
+    pointerStart.current = { x: e.clientX, y: e.clientY, dragging: false }
+    window.addEventListener('pointerup', () => {
+      if (pointerStart.current?.dragging) scheduleResume()
+      pointerStart.current = null
+    }, { once: true })
+  }
+  const onPointerMove = e => {
+    const s = pointerStart.current
+    if (!s || s.dragging) return
+    if (Math.hypot(e.clientX - s.x, e.clientY - s.y) > 4) { s.dragging = true; pause() }
+  }
+  const onWheel = e => { if (e.target.tagName === 'CANVAS') { pause(); scheduleResume() } }
 
-  const pick = c => onSelectCluster(selectedCluster === c ? null : c)
+  // Après un clic, le nuage glisse sous un curseur immobile : r3f ne relance le
+  // lancer de rayon qu'au prochain mouvement de souris, le survol serait donc figé
+  // sur ce point et bloquerait la rotation. On l'efface au moment du clic.
+  const pick = c => { setHovered(null); onSelectCluster(selectedCluster === c ? null : c) }
   const selectedWords = selectedCluster !== null ? (keywords[String(selectedCluster)] ?? []) : null
 
   const handleMouseMove = (e) => {
@@ -590,14 +713,26 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
     <div
       ref={containerRef}
       onMouseMove={handleMouseMove}
-      style={{ position: 'relative', height: HEIGHT, background: C.scene, borderRadius: 10, overflow: 'hidden' }}
+      onPointerDown={onPointerDown}
+      onPointerMove={onPointerMove}
+      onWheel={onWheel}
+      // Clic molette : bloque le défilement automatique du navigateur et affiche la main fermée
+      onMouseDown={e => {
+        if (e.button !== 1) return
+        e.preventDefault()
+        setPanning(true)
+        window.addEventListener('mouseup', () => setPanning(false), { once: true })
+      }}
+      // Double-clic dans la scène (pas sur le panneau ni les étiquettes) : recentrer
+      onDoubleClick={e => { if (e.target.tagName === 'CANVAS') setRecenter(n => n + 1) }}
+      style={{ position: 'relative', height: HEIGHT, background: C.scene, borderRadius: 10, overflow: 'hidden', ...style }}
     >
       <Canvas
         frameloop={autoRotate ? 'always' : 'demand'}
         dpr={[1, 1.5]}
         camera={{ position: [0, 0, 15], fov: FOV }}
         raycaster={{ params: { Points: { threshold: POINT_SIZE * 0.6 } } }}
-        style={{ cursor: hovered !== null ? 'crosshair' : 'grab' }}
+        style={{ cursor: panning ? 'grabbing' : hovered !== null ? 'crosshair' : 'grab' }}
       >
         <color attach="background" args={[C.scene]} />
         <Links points={points} pos={layout.pos} segs={layout.segs} selected={selectedCluster} />
@@ -608,8 +743,13 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
           onHover={setHovered}
           onPick={pick}
         />
-        <LabelLayout layout={layout} names={names} labelRefs={labelRefs} panelOpen={selectedCluster !== null} />
-        <AutoRotateControls autoRotate={autoRotate} onStart={onStart} onEnd={onEnd} />
+        <ViewShift top={overlayH} right={selectedCluster !== null ? PANEL_SPACE : 0} />
+        <Recenter trigger={recenter} />
+        <LabelLayout
+          layout={layout} names={names} labelRefs={labelRefs}
+          panelOpen={selectedCluster !== null} panelTop={overlayH} reservedTop={overlayH}
+        />
+        <AutoRotateControls autoRotate={autoRotate} />
       </Canvas>
 
       {/* Titres : ligne diagonale depuis le centre, puis titre souligné. Positions
@@ -648,6 +788,8 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
         })}
       </svg>
 
+      {overlayBox}
+
       {hovered !== null && points[hovered] && (
         <PointTooltip point={points[hovered]} name={names[points[hovered].cluster]} pos={tooltipPos} />
       )}
@@ -661,6 +803,7 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
           nReviews={clusterStats[selectedCluster]?.n ?? 0}
           description={descriptions[String(selectedCluster)] ?? null}
           onClose={() => onSelectCluster(null)}
+          top={overlayH || 20}
         />
       )}
     </div>

@@ -1,24 +1,14 @@
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useMemo } from 'react'
 import {
   LineChart, Line, Bar, BarChart, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
 } from 'recharts'
 import ClusterMap, { clusterName, colorOf } from './ClusterMap'
 import { C, SERIES, STEEL_RAMP, GRID, AXIS, TT } from './theme'
+import useFetchShared from './useFetch'
 
-const REFRESH_MS = 30_000
-
-function useFetch(url) {
-  const [data, setData] = useState(null)
-  useEffect(() => {
-    if (!url) return
-    const run = () => fetch(url).then(r => r.json()).then(setData).catch(() => setData([]))
-    run()
-    const id = setInterval(run, REFRESH_MS)
-    return () => clearInterval(id)
-  }, [url])
-  return data
-}
+// En cas d'échec sans données déjà affichées : liste vide (message « aucune donnée »)
+const useFetch = url => useFetchShared(url, { fallback: [] })
 
 function ProductBars({ data, color }) {
   return (
@@ -96,36 +86,42 @@ export default function AnalystDashboard() {
     <div className="gap">
 
       {/* ── Thèmes des avis (embeddings, UMAP, HDBSCAN) en 3D : premier graphique ── */}
-      <div className="card">
-        <div className="card-title">Topic modeling 3D</div>
-
+      {/* Scène 3D sur toute la carte (padding annulé) ; titre et étiquettes posés devant */}
+      <div className="card" style={clustered ? { padding: 0, overflow: 'hidden' } : undefined}>
         {!clustered
-          ? <div className="spinner">Chargement…</div>
-          : (
+          ? (
           <>
-            <ClusterMap
-              points={clustered}
-              keywords={clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}}
-              descriptions={clusterDesc && !Array.isArray(clusterDesc) ? clusterDesc : {}}
-              selectedCluster={selectedCluster}
-              onSelectCluster={setSelectedCluster}
-            />
-
-            {clustered.length > 0 && (
-              <div className="legend">
-                {Object.entries(clusterCounts).sort((a, b) => Number(a[0]) - Number(b[0])).map(([c, cnt]) => (
-                  <button
-                    key={c}
-                    className={`legend-item ${selectedCluster === Number(c) ? 'active' : ''}`}
-                    onClick={() => setSelectedCluster(selectedCluster === Number(c) ? null : Number(c))}
-                  >
-                    <span className="legend-dot" style={{ background: colorOf(c) }} />
-                    {clusterName(clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}, c)} <span>{cnt} avis</span>
-                  </button>
-                ))}
-              </div>
-            )}
+            <div className="card-title">Topic modeling 3D</div>
+            <div className="spinner">Chargement…</div>
           </>
+          ) : (
+          <ClusterMap
+            points={clustered}
+            keywords={clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}}
+            descriptions={clusterDesc && !Array.isArray(clusterDesc) ? clusterDesc : {}}
+            selectedCluster={selectedCluster}
+            onSelectCluster={setSelectedCluster}
+            style={{ borderRadius: 'var(--radius-l)' }}
+            overlay={
+              <>
+                <div className="card-title">Topic modeling 3D</div>
+                {clustered.length > 0 && (
+                  <div className="legend" style={{ marginTop: 16 }}>
+                    {Object.entries(clusterCounts).sort((a, b) => Number(a[0]) - Number(b[0])).map(([c, cnt]) => (
+                      <button
+                        key={c}
+                        className={`legend-item ${selectedCluster === Number(c) ? 'active' : ''}`}
+                        onClick={() => setSelectedCluster(selectedCluster === Number(c) ? null : Number(c))}
+                      >
+                        <span className="legend-dot" style={{ background: colorOf(c) }} />
+                        {clusterName(clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}, c)} <span>{cnt} avis</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </>
+            }
+          />
         )}
       </div>
 

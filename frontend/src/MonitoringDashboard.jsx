@@ -1,4 +1,4 @@
-import { useState, useEffect } from 'react'
+import useFetch from './useFetch'
 import {
   LineChart, Line, BarChart, Bar, PieChart, Pie, Cell,
   XAxis, YAxis, CartesianGrid, Tooltip, Legend, ResponsiveContainer,
@@ -67,28 +67,13 @@ function Stat({ label, value, unit }) {
 }
 
 export default function MonitoringDashboard() {
-  const [comparison,          setComparison]          = useState(null)
-  const [metrics,             setMetrics]             = useState(null)
-  const [kmeansMetrics,       setKmeansMetrics]       = useState(null)
-  const [sentimentCurve,      setSentimentCurve]      = useState(null)
-  const [predStats,           setPredStats]           = useState(null)
-
-  useEffect(() => {
-    const REFRESH_MS = 30_000
-    const fetchers = [
-      ['/datascience/overall-comparison',      setComparison],
-      ['/analytics/pipeline-metrics?limit=60', setMetrics],
-      ['/analytics/kmeans-metrics?limit=30',   setKmeansMetrics],
-      ['/analytics/sentiment-curve',           setSentimentCurve],
-      ['/datascience/prediction-stats',        setPredStats],
-    ]
-    const run = () => fetchers.forEach(([url, set]) =>
-      fetch(url).then(r => r.json()).then(set).catch(() => set(null))
-    )
-    run()
-    const id = setInterval(run, REFRESH_MS)
-    return () => clearInterval(id)
-  }, [])
+  // Rafraîchis en arrière-plan toutes les 30 s ; les graphiques ne changent qu'à
+  // l'arrivée de nouvelles données (voir useFetch.js)
+  const comparison     = useFetch('/datascience/overall-comparison')
+  const metrics        = useFetch('/analytics/pipeline-metrics?limit=60')
+  const kmeansMetrics  = useFetch('/analytics/kmeans-metrics?limit=30')
+  const sentimentCurve = useFetch('/analytics/sentiment-curve')
+  const predStats      = useFetch('/datascience/prediction-stats')
 
   // Le 1er run d'inférence est ignoré (démarrage à froid du modèle)
   const metricsDisplay = metrics ? metrics.slice(1) : []

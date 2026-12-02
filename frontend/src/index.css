@@ -237,6 +237,14 @@ tbody tr:hover td { background: rgba(28, 28, 30, 0.03); }
 }
 .legend-item.active { box-shadow: var(--creux-1); }
 .legend-item span { color: var(--texte-2); }
+/* Bandeau posé devant la scène 3D : laisse passer la souris vers le canvas, sauf sur les boutons */
+.map-overlay {
+  position: absolute; top: 0; left: 0; right: 0;
+  padding: 28px 28px 8px;
+  z-index: 3;
+  pointer-events: none;
+}
+.map-overlay button { pointer-events: auto; }
 .legend-dot { width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0; }
 
 .icon-btn {
