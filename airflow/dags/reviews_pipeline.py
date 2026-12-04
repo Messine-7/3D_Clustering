@@ -4,7 +4,8 @@ Toutes les 2 min, récupère les BATCH_SIZE reviews non traitées les plus ancie
 calcule ratio_helpfull, détecte la langue, prédit la note via le service
 d'inférence ONNX (nlptown/bert-base-multilingual-uncased-sentiment, voir
 inference/), insère dans amazon.reviews_cleaned et enregistre les temps
-d'exécution par étape dans amazon.pipeline_runs.
+d'exécution par étape dans amazon.pipeline_runs, avec le device utilisé par
+BERT (GPU ou CPU) pour ne pas mélanger les deux dans les moyennes.
 """
 
 from airflow import DAG
@@ -45,6 +46,18 @@ def _detecter_langue(texte: str) -> str:
     return "vide"
 
 
+def _device_bert(requests) -> str:
+    """« GPU » ou « CPU » selon le provider ONNX du modèle de sentiment ;
+    chaîne vide si le service ne répond pas."""
+    try:
+        provider = requests.get(f"{INFERENCE_URL}/health", timeout=5).json().get("sentiment_device") or ""
+    except Exception:
+        return ""
+    if not provider:
+        return ""
+    return "GPU" if provider.startswith("CUDA") else "CPU"
+
+
 def fetch_clean_insert(**_context):
     import requests
     from clickhouse_driver import Client
@@ -62,9 +75,12 @@ def fetch_clean_insert(**_context):
             t_lang_ms   UInt32,
             t_bert_ms   UInt32,
             t_insert_ms UInt32,
-            t_total_ms  UInt32
+            t_total_ms  UInt32,
+            device      LowCardinality(String) DEFAULT ''
         ) ENGINE = MergeTree() ORDER BY run_at
     """)
+    # Tables créées avant l'ajout de la colonne
+    client.execute("ALTER TABLE amazon.pipeline_runs ADD COLUMN IF NOT EXISTS device LowCardinality(String) DEFAULT ''")
 
     t_start = time.perf_counter()
 
@@ -107,7 +123,8 @@ def fetch_clean_insert(**_context):
     resp.raise_for_status()
     predictions = resp.json()["predictions"]
     t_bert_ms = int((time.perf_counter() - t0) * 1000)
-    log.info("BERT (ONNX) terminé en %d ms", t_bert_ms)
+    device = _device_bert(requests)
+    log.info("BERT (ONNX, %s) terminé en %d ms", device or "device inconnu", t_bert_ms)
 
     # ── 4. Build batch ────────────────────────────────────────────────────────
     now = datetime.now(timezone.utc).replace(tzinfo=None)
@@ -148,7 +165,7 @@ def fetch_clean_insert(**_context):
 
     # ── 6. Enregistrement des métriques ───────────────────────────────────────
     client.execute(
-        "INSERT INTO pipeline_runs (run_at, batch_size, t_fetch_ms, t_lang_ms, t_bert_ms, t_insert_ms, t_total_ms) VALUES",
+        "INSERT INTO pipeline_runs (run_at, batch_size, t_fetch_ms, t_lang_ms, t_bert_ms, t_insert_ms, t_total_ms, device) VALUES",
         [{
             "run_at":      now,
             "batch_size":  len(batch),
@@ -157,6 +174,7 @@ def fetch_clean_insert(**_context):
             "t_bert_ms":   t_bert_ms,
             "t_insert_ms": t_insert_ms,
             "t_total_ms":  t_total_ms,
+            "device":      device,
         }],
     )
 

@@ -4,7 +4,7 @@ Analyse de sentiment et clustering d'avis clients Amazon, avec un LLM local qui 
 
 Un clustering de texte présenté en nuage de points 2D est dur à interpréter : on voit des taches de couleur et une liste de mots-clés, et le reste est laissé au lecteur. Ce projet propose trois niveaux de lecture pour chaque groupe d'avis :
 
-1. **Une vue 3D interactive** des clusters (three.js, rendu allégé) : les avis d'un même cluster sont reliés en constellation, chaque cluster est titré par son mot dominant et la scène tourne lentement au repos ;
+1. **Une vue 3D interactive** des clusters (three.js, rendu allégé) : les avis d'un même cluster sont reliés en constellation, chaque cluster est titré par son mot dominant et la scène tourne lentement en continu et ne s'arrête que pendant un clic maintenu ou un glisser. Chaque cluster est arrondi le long de ses axes principaux, pour garder du volume sous tous les angles ;
 2. **Un nuage de mots** par cluster : les mots plus fréquents dans le cluster que dans les autres ;
 3. **L'avis d'un LLM** (Gemma 4 via Ollama, en local) qui reçoit les chiffres du cluster et des exemples d'avis, puis rend une *synthèse* (de quoi parle le groupe, quel sentiment domine) et un *avis d'analyste* (groupe cohérent ou fourre-tout, ce que révèlent les chiffres, une action concrète).
 
@@ -33,11 +33,14 @@ Tout tourne en local : BERT et le modèle d'embeddings sur le GPU (onnxruntime C
 - Produits les mieux et les moins bien notés, distribution des notes, filtre par produit
 - Clusters les plus mal notés : treemap de la part d'avis à 1-2★ (prédits) dans chaque cluster
 - Répartition des langues
-- Clusters en 3D en tête de page ; un clic sur un cluster ouvre son nuage de mots et l'analyse du LLM
+- Clusters en 3D en tête de page ; un clic sur un cluster ouvre son nuage de mots et l'analyse du LLM. Un volet repliable, à gauche, liste les clusters et permet de masquer les titres fléchés et l'avis affiché au survol d'une bulle ; les titres ne passent jamais par-dessus ce volet
 
 **Tableau de bord Monitoring**
 - Note réelle vs note prédite par BERT : par étoile, dans le temps, part de notes exactes et RMSE
-- Temps de chaque étape du pipeline (fetch → détection de langue → BERT → insert)
+- Temps de chaque étape du pipeline (fetch → détection de langue → BERT → insert), avec la date et l'heure locale de chaque run
+- Device de BERT (GPU ou CPU) enregistré à chaque run : les temps moyens ne portent que sur le device actuel, pour ne pas mélanger des runs sur processeur et sur carte graphique
+- État de la file : avis traités sur avis chargés, nombre en attente, ou « file vide » avec l'heure du dernier run. Un graphique qui ne bouge plus signale ainsi une file vide plutôt qu'une panne
+- Temps du clustering : embeddings, UMAP + HDBSCAN et synthèse par le LLM
 
 ## Architecture
 
@@ -78,7 +81,9 @@ Toutes les 2 minutes, prend les 250 avis les plus anciens pas encore traités et
 - calcule le **ratio d'utilité** (votes utiles / votes totaux) ;
 - **détecte la langue** (`langdetect`) ;
 - **prédit la note** avec BERT, en appelant le service d'inférence ONNX (`POST /predict`). Le modèle y est chargé une seule fois au démarrage au lieu d'être rechargé à chaque exécution. Le titre de l'avis est répété devant le texte pour peser plus qu'un texte long et bruité ;
-- écrit le résultat dans `reviews_cleaned` et le temps de chaque étape dans `pipeline_runs`.
+- écrit le résultat dans `reviews_cleaned` et le temps de chaque étape dans `pipeline_runs`, avec le device utilisé par BERT (`GPU` ou `CPU`, lu sur `/health` du service d'inférence).
+
+Quand tous les avis chargés sont traités, le DAG s'arrête sans rien écrire : pour relancer le flux, il suffit de charger de nouveaux avis (voir [Lancement](#lancement)).
 
 ### `kmeans_pipeline` — clustering et analyse par LLM
 Toutes les 10 minutes, la méthode embeddings + UMAP + HDBSCAN (celle de BERTopic), qui ne dépend ni de la langue ni du jeu de données :
@@ -87,7 +92,7 @@ Toutes les 10 minutes, la méthode embeddings + UMAP + HDBSCAN (celle de BERTopi
 - regroupe avec **HDBSCAN** : le nombre de clusters est trouvé seul, et les avis isolés restent hors cluster (bruit) au lieu d'être forcés dans un fourre-tout ;
 - extrait les **mots distinctifs** de chaque cluster : score p(mot | cluster) × log(p(mot | cluster) / p(mot | autres)). Un mot présent partout (« phone », « great ») a un score nul, sans liste de mots à maintenir ;
 - calcule une projection **UMAP 3D** pour la vue (`cluster_points`) ;
-- envoie au LLM, pour chaque cluster : taille, mots-clés (et ceux des autres clusters pour comparer), note moyenne prédite par BERT (la même que dans le tableau de bord), part d'avis négatifs et positifs, 10 avis tirés au hasard. Le LLM répond par une synthèse et un avis d'analyste ;
+- envoie au LLM, pour chaque cluster : taille, mots-clés (et ceux des autres clusters pour comparer), note moyenne prédite par BERT (la même que dans le tableau de bord), part d'avis négatifs et positifs, 50 avis tirés au hasard (300 caractères au plus chacun). Le LLM répond par une synthèse et un avis d'analyste ;
 - met à jour le cluster de chaque avis.
 
 ## Démarrage
@@ -118,6 +123,12 @@ pip install clickhouse-driver
 python scripts/load_data.py --limit 5000   # échantillon ; sans --limit pour tout charger
 ```
 
+Pour ajouter des avis plus tard sans recharger ceux déjà en base, sauter les lignes déjà chargées :
+```bash
+python scripts/load_data.py --skip 5000 --limit 5000   # les avis 5 001 à 10 000 du fichier
+```
+Le DAG `reviews_pipeline` les prend en charge dès son passage suivant.
+
 > **Premier lancement : prévoir du temps.** Le service d'inférence télécharge le modèle BERT depuis Hugging Face (environ 700 Mo) puis l'exporte en ONNX pendant le `docker build`. Selon la connexion, comptez de 5 à 15 minutes, et environ 1,1 Go pour l'image finale. Les builds suivants réutilisent le cache Docker et sont quasi immédiats.
 
 | Service | URL |
@@ -146,7 +157,8 @@ Avec Gemma 4, l'appel envoie `reasoning_effort: "none"` : sans ce réglage, le m
 |---|---|
 | `GET /reviews` | Avis bruts, filtres par produit et par note |
 | `GET /products/stats`, `/products/{asin}/stats` | Statistiques par produit |
-| `GET /analytics/*` | Courbe de sentiment, meilleurs et pires produits, langues, distribution, métriques du pipeline |
+| `GET /analytics/*` | Courbe de sentiment, meilleurs et pires produits, langues, distribution, métriques du pipeline (avec le device de BERT) |
+| `GET /analytics/pipeline-queue` | État de la file : avis chargés, traités, en attente, dernier run |
 | `GET /datascience/*` | Réel vs prédit, accuracy et RMSE, mots-clés et analyses des clusters, points 3D |
 
 Exemples :
@@ -169,7 +181,7 @@ data_source/    notebook d'exploration (données non versionnées)
 ```
 
 ## Limites et suites possibles
-- **Débit** : 250 avis toutes les 2 minutes, c'est volontairement un flux simulé. Il faudrait environ 26 heures pour traiter tout le jeu de données.
+- **Débit** : 250 avis toutes les 2 minutes, c'est volontairement un flux simulé. Il faudrait environ 26 heures pour traiter tout le jeu de données. Sur GPU, BERT traite un lot en moins d'une seconde (environ 3 ms par avis, contre 50 à 80 ms sur CPU) : c'est la cadence du DAG qui limite, plus le modèle.
 - **Service d'inférence ONNX** (`inference/`) : le modèle est exporté en ONNX à la première étape du `docker build` (qui télécharge le modèle, environ 700 Mo, depuis Hugging Face) ; l'image finale ne contient pas PyTorch. Une quantification int8 (`onnxruntime.quantization.quantize_dynamic`) pourrait encore diviser le temps d'inférence par deux environ, au prix d'une légère perte de précision.
 - **UMAP et HDBSCAN** tournent sur le CPU (umap-learn, scikit-learn). Les passer sur le GPU demanderait RAPIDS cuML, une image de plusieurs Go.
 - **Clustering** : il est recalculé sur tous les avis à chaque passage, de même que sa projection 3D (table `cluster_points`). C'est adapté à une démonstration, pas à des millions d'avis.

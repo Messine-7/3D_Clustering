@@ -6,6 +6,7 @@ Usage :
     pip install clickhouse-driver
     python scripts/load_data.py                       # fichier par défaut, tout le fichier
     python scripts/load_data.py --limit 5000          # échantillon pour une démo rapide
+    python scripts/load_data.py --skip 5000 --limit 5000  # les 5 000 avis suivants
     python scripts/load_data.py --truncate            # vide la table avant de charger
 """
 
@@ -46,6 +47,7 @@ def main() -> int:
     parser.add_argument("--port", type=int, default=9000)
     parser.add_argument("--batch-size", type=int, default=10_000)
     parser.add_argument("--limit", type=int, default=None, help="nombre maximum d'avis à charger")
+    parser.add_argument("--skip", type=int, default=0, help="nombre d'avis du fichier à sauter avant de charger")
     parser.add_argument("--truncate", action="store_true", help="vider amazon.reviews avant le chargement")
     args = parser.parse_args()
 
@@ -59,9 +61,12 @@ def main() -> int:
         print("Table amazon.reviews vidée.")
 
     insert = f"INSERT INTO reviews ({', '.join(COLUMNS)}) VALUES"
-    batch, total, errors = [], 0, 0
+    batch, total, errors, skipped = [], 0, 0, 0
     with args.file.open(encoding="utf-8") as f:
         for line in f:
+            if skipped < args.skip:
+                skipped += line.strip() != ""
+                continue
             if args.limit is not None and total + len(batch) >= args.limit:
                 break
             if not line.strip():
@@ -82,7 +87,7 @@ def main() -> int:
         client.execute(insert, batch)
         total += len(batch)
 
-    print(f"Terminé : {total:,} avis chargés, {errors} lignes ignorées.".replace(",", " "))
+    print(f"Terminé : {total:,} avis chargés".replace(",", " ") + f", {errors} lignes ignorées.")
     return 0
 
 

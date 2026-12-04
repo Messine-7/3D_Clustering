@@ -28,6 +28,8 @@ CH_CONN = dict(host="clickhouse", port=9000, database="amazon", user="default", 
 
 TOP_WORDS = 25           # mots stockés pour le nuage de mots
 PROMPT_WORDS = 10        # mots transmis au LLM
+PROMPT_REVIEWS = 50      # avis tirés au hasard et transmis au LLM (300 caractères max chacun,
+                         # ≈ 4 000 tokens : tient dans le contexte de 8 192 d'Ollama)
 
 EMBED_BATCH = 200        # avis envoyés par appel à /embed
 UMAP_NEIGHBORS = 15      # taille du voisinage local gardé par UMAP
@@ -81,7 +83,7 @@ def _llm_client():
 
 
 def _cluster_prompt(cid, members, n_total, keywords_by_cluster) -> str:
-    """Prompt d'un cluster : chiffres, mots-clés, 10 avis tirés au hasard.
+    """Prompt d'un cluster : chiffres, mots-clés, PROMPT_REVIEWS avis tirés au hasard.
 
     Note prédite par BERT uniquement, calculée comme dans le panneau du tableau de
     bord (avis prédits seulement) : le texte du LLM et le panneau affichent la même note.
@@ -102,7 +104,7 @@ def _cluster_prompt(cid, members, n_total, keywords_by_cluster) -> str:
     ) or "- aucun autre cluster"
 
     pool = predicted or members
-    sample = random.sample(pool, min(10, len(pool)))
+    sample = random.sample(pool, min(PROMPT_REVIEWS, len(pool)))
     formatted = "\n".join(f'- [{int(r[4] or 0)}★] "{r[2][:300]}"' for r in sample)
 
     return (

@@ -13,6 +13,31 @@ const STEPS = [
   { key: 't_insert_ms', name: 'Insert DB',  color: SERIES[3] },
 ]
 
+// run_at arrive en UTC (« 2026-12-01 12:20 ») : affiché en heure locale, avec la date
+const toLocal = v => new Date(v.replace(' ', 'T') + 'Z')
+const pad = n => String(n).padStart(2, '0')
+const fmtRun = v => {
+  const d = toLocal(v)
+  return `${pad(d.getDate())}/${pad(d.getMonth() + 1)} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+const fmtNum = n => n.toLocaleString('fr-FR')
+
+function QueueBadge({ queue }) {
+  if (!queue) return null
+  const empty = queue.pending === 0
+  return (
+    <div className="queue-badge">
+      <span className="legend-dot" style={{ background: empty ? SERIES[2] : C.acier }} />
+      <span>
+        <strong>{fmtNum(queue.processed)} / {fmtNum(queue.total)}</strong> avis traités
+        {empty
+          ? <> · file vide{queue.last_run_at && <> depuis le {fmtRun(queue.last_run_at)}</>}</>
+          : <> · {fmtNum(queue.pending)} en attente</>}
+      </span>
+    </div>
+  )
+}
+
 function Row({ color, label, value }) {
   return (
     <p style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '2px 0' }}>
@@ -28,7 +53,9 @@ function PipelineTooltip({ active, payload, label }) {
   const r = payload[0].payload
   return (
     <div style={TOOLTIP_BOX}>
-      <p style={{ color: C.texte2, marginBottom: 6 }}>{label} · {r.batch_size} avis</p>
+      <p style={{ color: C.texte2, marginBottom: 6 }}>
+        {fmtRun(label)} · {r.batch_size} avis{r.device && ` · ${r.device}`}
+      </p>
       {[...STEPS].reverse().map(s => <Row key={s.key} color={s.color} label={s.name} value={`${r[s.key]} ms`} />)}
       <p style={{ marginTop: 6, paddingTop: 6, borderTop: `1px solid ${C.creux}`, fontWeight: 700 }}>
         Total : {r.t_total_ms} ms
@@ -43,7 +70,7 @@ function KmeansTooltip({ active, payload, label }) {
   return (
     <div style={TOOLTIP_BOX}>
       <p style={{ color: C.texte2, marginBottom: 6 }}>
-        {label} · {r.n_reviews} avis, {r.n_clusters} clusters
+        {fmtRun(label)} · {r.n_reviews} avis, {r.n_clusters} clusters
         {r.method === 'umap_hdbscan' && `, ${r.n_noise} en bruit (${Math.round(r.n_noise / r.n_reviews * 100)} %)`}
       </p>
       <Row color={C.acier} label={`LLM${r.llm_model ? ` ${r.llm_model}` : ''}`}
@@ -74,18 +101,23 @@ export default function MonitoringDashboard() {
   const kmeansMetrics  = useFetch('/analytics/kmeans-metrics?limit=30')
   const sentimentCurve = useFetch('/analytics/sentiment-curve')
   const predStats      = useFetch('/datascience/prediction-stats')
+  const queue          = useFetch('/analytics/pipeline-queue')
 
   // Le 1er run d'inférence est ignoré (démarrage à froid du modèle)
   const metricsDisplay = metrics ? metrics.slice(1) : []
   const lastRun = metricsDisplay.at(-1)
   const batchSize = metricsDisplay.length ? Math.max(...metricsDisplay.map(r => r.batch_size)) : null
-  const avgBert = metricsDisplay.length
-    ? Math.round(metricsDisplay.reduce((s, r) => s + r.t_bert_ms, 0) / metricsDisplay.length)
-    : null
-  const avgBertPerReview = metricsDisplay.length
-    ? (metricsDisplay.reduce((s, r) => s + r.t_bert_ms, 0) /
-       metricsDisplay.reduce((s, r) => s + r.batch_size, 0)).toFixed(0)
-    : null
+  // Moyennes BERT sur les seuls runs du device actuel (GPU et CPU ne se comparent
+  // pas), sans le 1er run sur ce device (préchauffage du modèle / de CUDA)
+  const device = lastRun?.device
+  const sameDevice = metricsDisplay.filter(r => r.device === device)
+  const bertRuns = sameDevice.length > 1 && metricsDisplay[0].device !== device ? sameDevice.slice(1) : sameDevice
+  const bertTotal = bertRuns.reduce((s, r) => s + r.t_bert_ms, 0)
+  const avgBert = bertRuns.length ? Math.round(bertTotal / bertRuns.length) : null
+  const perReview = bertRuns.length ? bertTotal / bertRuns.reduce((s, r) => s + r.batch_size, 0) : null
+  // Sur GPU on passe sous les 10 ms/avis : une décimale pour garder l'information
+  const avgBertPerReview = perReview === null ? null : perReview.toFixed(perReview < 10 ? 1 : 0)
+  const deviceTag = device ? ` (${device})` : ''
 
   // Runs de clustering : temps convertis en secondes (le LLM se compte en minutes)
   const kmeansDisplay = (kmeansMetrics || []).map(r => ({
@@ -94,14 +126,17 @@ export default function MonitoringDashboard() {
     t_llm_s:    +(r.t_llm_ms / 1000).toFixed(1),
     t_embed_s:  +((r.t_embed_ms || 0) / 1000).toFixed(1),
   }))
-  const llmRuns = kmeansDisplay.filter(r => r.t_llm_ms > 0)
-  const avgLlmS = llmRuns.length
-    ? llmRuns.reduce((s, r) => s + r.t_llm_s, 0) / llmRuns.length
-    : null
-  const avgLlmPerClusterS = llmRuns.length
-    ? llmRuns.reduce((s, r) => s + r.t_llm_s, 0) / llmRuns.reduce((s, r) => s + r.n_clusters, 0)
-    : null
-  const llmModel = llmRuns.at(-1)?.llm_model
+  // Temps LLM : médianes sur les runs du modèle actuel. Un run où le modèle est
+  // chargé en VRAM, ou où le GPU est pris par autre chose, peut durer 20 à 60 fois
+  // plus : une moyenne en serait tirée vers le haut.
+  const llmModel = kmeansDisplay.filter(r => r.t_llm_ms > 0).at(-1)?.llm_model
+  const llmRuns = kmeansDisplay.filter(r => r.t_llm_ms > 0 && r.llm_model === llmModel)
+  const median = xs => {
+    const s = [...xs].sort((a, b) => a - b), m = Math.floor(s.length / 2)
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
+  }
+  const avgLlmS = llmRuns.length ? median(llmRuns.map(r => r.t_llm_s)) : null
+  const avgLlmPerClusterS = llmRuns.length ? median(llmRuns.map(r => r.t_llm_s / r.n_clusters)) : null
 
   const donutData = predStats
     ? [
@@ -221,14 +256,14 @@ export default function MonitoringDashboard() {
           </div>
           <div className="stats">
             {lastRun && <>
-              <Stat label="BERT moyen / run" value={avgBert} unit="ms" />
-              <Stat label="BERT moyen / avis" value={avgBertPerReview} unit="ms" />
+              <Stat label={`BERT moyen / run${deviceTag}`} value={avgBert} unit="ms" />
+              <Stat label={`BERT moyen / avis${deviceTag}`} value={avgBertPerReview} unit="ms" />
               {/* Taille de lot configurée : le dernier run peut ne traiter que le reste de la file */}
               <Stat label="Lot / run" value={batchSize} unit="avis" />
             </>}
             {avgLlmS !== null && <>
-              <Stat label={`LLM${llmModel ? ` ${llmModel}` : ''} / run`} value={avgLlmS.toFixed(0)} unit="s" />
-              <Stat label="LLM / cluster" value={avgLlmPerClusterS.toFixed(0)} unit="s" />
+              <Stat label={`LLM${llmModel ? ` ${llmModel}` : ''} / run (médiane)`} value={avgLlmS.toFixed(0)} unit="s" />
+              <Stat label="LLM / cluster (médiane)" value={avgLlmPerClusterS.toFixed(1)} unit="s" />
             </>}
           </div>
         </div>
@@ -238,6 +273,7 @@ export default function MonitoringDashboard() {
             <div style={{ fontSize: 14, fontWeight: 600, marginBottom: 12 }}>
               reviews_pipeline <span style={{ color: C.texte2, fontWeight: 400 }}>· fetch, langdetect, BERT, insert (ms)</span>
             </div>
+            <QueueBadge queue={queue} />
             {!metrics
               ? <div className="spinner">Chargement…</div>
               : metricsDisplay.length === 0
@@ -246,7 +282,7 @@ export default function MonitoringDashboard() {
               <ResponsiveContainer width="100%" height={240}>
                 <BarChart data={metricsDisplay} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
                   <CartesianGrid {...GRID} />
-                  <XAxis dataKey="run_at" {...AXIS} tickFormatter={v => v.slice(11)} interval="preserveStartEnd" minTickGap={24} />
+                  <XAxis dataKey="run_at" {...AXIS} tickFormatter={fmtRun} interval="preserveStartEnd" minTickGap={24} />
                   <YAxis {...AXIS} width={56} unit=" ms" />
                   <Tooltip content={<PipelineTooltip />} cursor={TT.cursor} />
                   <Legend {...LEGEND} />
@@ -272,7 +308,7 @@ export default function MonitoringDashboard() {
               <ResponsiveContainer width="100%" height={240}>
                 <BarChart data={kmeansDisplay} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
                   <CartesianGrid {...GRID} />
-                  <XAxis dataKey="run_at" {...AXIS} tickFormatter={v => v.slice(11)} interval="preserveStartEnd" minTickGap={24} />
+                  <XAxis dataKey="run_at" {...AXIS} tickFormatter={fmtRun} interval="preserveStartEnd" minTickGap={24} />
                   <YAxis {...AXIS} width={48} unit=" s" />
                   <Tooltip content={<KmeansTooltip />} cursor={TT.cursor} />
                   <Legend {...LEGEND} />

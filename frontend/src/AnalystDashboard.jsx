@@ -3,7 +3,7 @@ import {
   LineChart, Line, Bar, BarChart, PieChart, Pie, Cell, Treemap,
   XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
 } from 'recharts'
-import ClusterMap, { clusterName, colorOf } from './ClusterMap'
+import ClusterMap, { clusterName } from './ClusterMap'
 import { C, SERIES, STEEL_RAMP, GRID, AXIS, TT, FONT } from './theme'
 import useFetchShared from './useFetch'
 
@@ -152,14 +152,13 @@ export default function AnalystDashboard() {
   // ils sont comptés mais pas affichés dans la vue 3D
   const allPoints = Array.isArray(clusters) ? clusters : null
   const clustered = useMemo(() => (allPoints ? allPoints.filter(p => p.cluster >= 0) : null), [allPoints])
-  const clusterCounts = {}
-  ;(clustered || []).forEach(p => { clusterCounts[p.cluster] = (clusterCounts[p.cluster] || 0) + 1 })
 
   return (
     <div className="gap">
 
       {/* ── Thèmes des avis (embeddings, UMAP, HDBSCAN) en 3D : premier graphique ── */}
-      {/* Scène 3D sur toute la carte (padding annulé) ; titre et étiquettes posés devant */}
+      {/* Scène 3D sur toute la carte (padding annulé) ; titre posé devant, étiquettes
+          des clusters dans le volet de ClusterMap */}
       <div className="card" style={clustered ? { padding: 0, overflow: 'hidden' } : undefined}>
         {!clustered
           ? (
@@ -175,25 +174,7 @@ export default function AnalystDashboard() {
             selectedCluster={selectedCluster}
             onSelectCluster={setSelectedCluster}
             style={{ borderRadius: 'var(--radius-l)' }}
-            overlay={
-              <>
-                <div className="card-title">Topic modeling 3D</div>
-                {clustered.length > 0 && (
-                  <div className="legend" style={{ marginTop: 16 }}>
-                    {Object.entries(clusterCounts).sort((a, b) => Number(a[0]) - Number(b[0])).map(([c, cnt]) => (
-                      <button
-                        key={c}
-                        className={`legend-item ${selectedCluster === Number(c) ? 'active' : ''}`}
-                        onClick={() => setSelectedCluster(selectedCluster === Number(c) ? null : Number(c))}
-                      >
-                        <span className="legend-dot" style={{ background: colorOf(c) }} />
-                        {clusterName(clusterKw && !Array.isArray(clusterKw) ? clusterKw : {}, c)} <span>{cnt} avis</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </>
-            }
+            overlay={<div className="card-title">Topic modeling 3D</div>}
           />
         )}
       </div>

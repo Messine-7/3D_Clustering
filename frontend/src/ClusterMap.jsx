@@ -76,10 +76,13 @@ const SEP_MARGIN = 1.1       // espace entre deux clusters, en multiple de la so
 const CLUSTER_SCALE = 0.25   // rayon d'un cluster = CLUSTER_SCALE × racine cubique de son nombre d'avis
 const PACK = 1.5             // écart initial des centres, en rayons moyens (la séparation corrige ensuite)
 const SEP_COVER = 0.9        // part des avis d'un cluster contenue dans sa sphère d'encombrement
-const POINT_SIZE = 0.11      // diamètre d'un point, en unités monde
+// Diamètre d'une bulle = POINT_LINK_RATIO × longueur médiane des liens. Un lien
+// n'est visible que s'il est plus long que les bulles qu'il relie : à 1, la moitié
+// des liens dépassent, la constellation se lit et les bulles restent détachées.
+const POINT_LINK_RATIO = 0.4
 const FOV = 50
 const AUTO_ROTATE_SPEED = 0.3   // ≈ un tour en 3 min 20
-const RESUME_AFTER_MS = 2500    // reprise de la rotation après une manipulation
+const HOLD_MS = 200              // clic maintenu au-delà de ce délai : la rotation s'arrête
 const LABEL_FONT = `600 13px ${FONT}`
 const PANEL_SPACE = 360         // largeur du panneau de cluster (340) + sa marge droite (20)
 const LABEL_EASE = 6           // vitesse de glissement des titres (plus bas = plus doux)
@@ -123,6 +126,49 @@ function knnSegments(idx, pos) {
   return segs.filter(s => s[2] <= maxD2).map(([i, j]) => [i, j])
 }
 
+// Épaisseur des clusters : UMAP produit souvent des clusters plats ou en aiguille
+// (axe le plus fin à 10-30 % du plus long), qui disparaissent quand la scène tourne
+// et les présente par la tranche. Chaque cluster est étiré le long de ses axes
+// principaux vers une forme plus ronde : écart-type de chaque axe multiplié par
+// (moyenne géométrique / écart-type)^ROUNDING. 0 = forme d'origine, 1 = boule ;
+// à 0,5 un rapport 0,1 devient 0,32 et 0,3 devient 0,55 : la forme reste lisible.
+const ROUNDING = 0.5
+
+// Axes principaux d'une matrice symétrique 3×3 (méthode de Jacobi) :
+// renvoie les valeurs propres et les vecteurs propres (en colonnes de V).
+function eigenSym3(M) {
+  const A = M.map(r => r.slice())
+  const V = [[1, 0, 0], [0, 1, 0], [0, 0, 1]]
+  for (let sweep = 0; sweep < 30; sweep++) {
+    if (Math.abs(A[0][1]) + Math.abs(A[0][2]) + Math.abs(A[1][2]) < 1e-12) break
+    for (const [p, q] of [[0, 1], [0, 2], [1, 2]]) {
+      if (Math.abs(A[p][q]) < 1e-15) continue
+      const th = (A[q][q] - A[p][p]) / (2 * A[p][q])
+      const t = (th >= 0 ? 1 : -1) / (Math.abs(th) + Math.sqrt(th * th + 1))
+      const c = 1 / Math.sqrt(t * t + 1), sn = t * c
+      for (let k = 0; k < 3; k++) { const a = A[k][p], b = A[k][q]; A[k][p] = c * a - sn * b; A[k][q] = sn * a + c * b }
+      for (let k = 0; k < 3; k++) { const a = A[p][k], b = A[q][k]; A[p][k] = c * a - sn * b; A[q][k] = sn * a + c * b }
+      for (let k = 0; k < 3; k++) { const a = V[k][p], b = V[k][q]; V[k][p] = c * a - sn * b; V[k][q] = sn * a + c * b }
+    }
+  }
+  return { values: [A[0][0], A[1][1], A[2][2]], V }
+}
+
+// Écarts au centre d'un cluster, arrondis le long de ses axes principaux
+function roundedOffsets(idx, arr, c) {
+  const off = idx.map(i => [0, 1, 2].map(k => arr[i][k] - c[k]))
+  if (idx.length < 4 || ROUNDING <= 0) return off
+  const cov = [0, 1, 2].map(a => [0, 1, 2].map(b => off.reduce((s, o) => s + o[a] * o[b], 0) / off.length))
+  const { values, V } = eigenSym3(cov)
+  const sd = values.map(v => Math.sqrt(Math.max(v, 1e-12)))
+  const g = Math.cbrt(sd[0] * sd[1] * sd[2])
+  const f = sd.map(x => (g / x) ** ROUNDING)
+  return off.map(o => {
+    const proj = [0, 1, 2].map(j => (o[0] * V[0][j] + o[1] * V[1][j] + o[2] * V[2][j]) * f[j])
+    return [0, 1, 2].map(k => proj[0] * V[k][0] + proj[1] * V[k][1] + proj[2] * V[k][2])
+  })
+}
+
 function layout3D(points) {
   const n = points.length
   const axes = ['x', 'y', 'z']
@@ -141,17 +187,19 @@ function layout3D(points) {
   // interne est conservée. Un cluster générique, au centre du nuage, ne reste donc
   // plus noyé au milieu des autres.
   //
-  // Avant cela, deux corrections de lisibilité :
+  // Avant cela, trois corrections de lisibilité :
+  // - épaisseur : chaque cluster est arrondi le long de ses axes principaux (ROUNDING) ;
   // - taille : chaque cluster est remis à l'échelle pour que son rayon suive la
   //   racine cubique de son nombre d'avis (densité de bulles homogène, liens visibles) ;
   // - rapprochement : les centres sont ramenés vers le milieu en gardant leur
   //   direction ; la séparation ci-dessous écarte ensuite juste ce qu'il faut.
   const groups = Object.values(members).map(idx => {
     const c = centerOf(idx, norm)
-    const d = idx.map(i => Math.hypot(norm[i][0] - c[0], norm[i][1] - c[1], norm[i][2] - c[2])).sort((a, b) => a - b)
+    const off = roundedOffsets(idx, norm, c)
+    const d = off.map(o => Math.hypot(...o)).sort((a, b) => a - b)
     const r0 = d[Math.floor((d.length - 1) * SEP_COVER)] || 0.1
     const r = CLUSTER_SCALE * Math.cbrt(idx.length)
-    return { idx, orig: c, s: r / r0, c: c.slice(), r }
+    return { idx, off, orig: c, s: r / r0, c: c.slice(), r }
   })
   const meanR = groups.reduce((s, g) => s + g.r, 0) / (groups.length || 1)
   const spread = Math.max(...groups.map(g => Math.hypot(...g.orig))) || 1
@@ -177,7 +225,7 @@ function layout3D(points) {
   }
   const exploded = norm.slice()
   groups.forEach(g => {
-    g.idx.forEach(i => { exploded[i] = norm[i].map((v, k) => g.c[k] + (v - g.orig[k]) * g.s) })
+    g.idx.forEach((i, m) => { exploded[i] = g.off[m].map((v, k) => g.c[k] + v * g.s) })
   })
   // Recentrage : le nuage reste au centre de la rotation
   const gc = [0, 1, 2].map(k => exploded.reduce((s, q) => s + q[k], 0) / n)
@@ -192,7 +240,10 @@ function layout3D(points) {
     return { cluster: Number(c), center, radius: d[Math.floor(d.length * 0.85)] ?? 0 }
   })
   const segs = Object.values(members).flatMap(idx => knnSegments(idx, pos))
-  return { pos, clusters, segs }
+  const len = segs.map(([a, b]) => Math.hypot(pos[a][0] - pos[b][0], pos[a][1] - pos[b][1], pos[a][2] - pos[b][2]))
+    .sort((x, y) => x - y)
+  const pointSize = POINT_LINK_RATIO * (len[Math.floor(len.length / 2)] || 0.05)
+  return { pos, clusters, segs, pointSize }
 }
 
 const VERT = /* glsl */`
@@ -223,7 +274,7 @@ const FRAG = /* glsl */`
   }
 `
 
-function PointCloud({ points, pos, selected, onHover, onPick }) {
+function PointCloud({ points, pos, pointSize, selected, onHover, onPick }) {
   const { size, gl } = useThree()
   const geometry = useMemo(() => {
     const g = new THREE.BufferGeometry()
@@ -247,11 +298,12 @@ function PointCloud({ points, pos, selected, onHover, onPick }) {
     fragmentShader: FRAG,
     transparent: true,
     uniforms: {
-      uSize: { value: POINT_SIZE },
+      uSize: { value: pointSize },
       uScale: { value: 1 },
       uHalo: { value: new THREE.Color(C.scene) },
     },
   }), [])
+  material.uniforms.uSize.value = pointSize
   material.uniforms.uScale.value = (size.height * gl.getPixelRatio()) / (2 * Math.tan((FOV * Math.PI) / 360))
   material.depthWrite = selected === null
 
@@ -314,12 +366,13 @@ function textWidth(t) {
 // le nuage reste centré dans la zone libre, sans réduire le champ ni la taille du canvas.
 // Quand le panneau du cluster est ouvert, le rendu glisse aussi vers la gauche de la
 // moitié de la largeur du panneau : le nuage reste centré dans l'espace visible.
-function ViewShift({ top, right }) {
+// Le volet des étiquettes, à gauche, le fait glisser vers la droite de la même façon.
+function ViewShift({ top, right, left = 0 }) {
   const cur = useRef({ x: 0, y: -top / 2 })
   const { invalidate } = useThree()
-  useEffect(() => { invalidate() }, [top, right, invalidate])
+  useEffect(() => { invalidate() }, [top, right, left, invalidate])
   useFrame(({ camera, size }, delta) => {
-    const tx = right / 2, ty = -top / 2
+    const tx = (right - left) / 2, ty = -top / 2
     const k = 1 - Math.exp(-Math.min(delta, 0.1) * 8)
     const c = cur.current
     c.x += (tx - c.x) * k
@@ -356,7 +409,7 @@ function Recenter({ trigger }) {
   return null
 }
 
-function LabelLayout({ layout, names, labelRefs, panelOpen, panelTop, reservedTop }) {
+function LabelLayout({ layout, names, labelRefs, panelOpen, panelTop, reservedTop, avoid = [] }) {
   const memo = useRef({})            // dernier placement retenu, pour la stabilité
   const v = useMemo(() => new THREE.Vector3(), [])
 
@@ -394,8 +447,12 @@ function LabelLayout({ layout, names, labelRefs, panelOpen, panelTop, reservedTo
       return false
     }
 
-    const boxes = [[0, 0, W, reservedTop]]               // bandeau titre + étiquettes
-    if (panelOpen) boxes.push([W - 380, panelTop, W, H])
+    // Zones interdites aux titres : bandeau du titre, volet des étiquettes, panneau
+    // du cluster. Un titre ne s'y pose jamais, même faute de meilleure place.
+    const forbidden = [[0, 0, W, reservedTop], ...avoid]
+    if (panelOpen) forbidden.push([W - 380, panelTop, W, H])
+    const hitsForbidden = (x0, y0, x1, y1) => forbidden.some(b => x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1])
+    const boxes = forbidden.slice()                      // + titres déjà placés
     const hitsBox = (x0, y0, x1, y1) => boxes.some(b => x0 < b[2] && x1 > b[0] && y0 < b[3] && y1 > b[1])
 
     const g = toScreen([0, 0, 0])
@@ -451,12 +508,21 @@ function LabelLayout({ layout, names, labelRefs, panelOpen, panelTop, reservedTo
         }
       }
       if (!best) {
-        // Aucun emplacement libre : diagonale principale, au plus loin, ramenée dans le cadre
+        // Aucun emplacement libre : diagonale principale, au plus loin, ramenée dans le
+        // cadre. Le titre peut alors chevaucher des bulles ou un autre titre, mais
+        // jamais une zone interdite : dans ce cas, il est masqué jusqu'à la prochaine place.
         const [qx, qy] = quads[0]
         const L = L_MAX
         const ex = Math.min(W - tw - 16, Math.max(tw + 16, c[0] + qx * L * Math.SQRT1_2))
         const ey = Math.min(H - 6, Math.max(26, c[1] + qy * L * Math.SQRT1_2))
-        best = { ex, ey, ux: ex + qx * (tw + 8), qx, box: [ex, ey - 20, ex, ey], q: null, L }
+        const ux = ex + qx * (tw + 8)
+        const box = [Math.min(ex, ux), ey - 20, Math.max(ex, ux), ey + 2]
+        if (hitsForbidden(...box)) {
+          refs.group.style.visibility = 'hidden'
+          delete memo.current[cl.cluster]
+          continue
+        }
+        best = { ex, ey, ux, qx, box, q: null, L }
       }
       boxes.push([best.box[0] - 6, best.box[1] - 4, best.box[2] + 6, best.box[3] + 4])
 
@@ -478,10 +544,27 @@ function LabelLayout({ layout, names, labelRefs, panelOpen, panelTop, reservedTo
       refs.text.setAttribute('y', ey - 6)
       refs.text.setAttribute('text-anchor', dir > 0 ? 'start' : 'end')
       refs.text.style.opacity = Math.min(1, Math.abs(s.side) * 1.5)   // fondu pendant un changement de côté
-      refs.group.style.visibility = 'visible'
+      // Pendant le glissement, le titre lissé peut traverser une zone interdite : masqué
+      const sx0 = Math.min(ex, ux), sx1 = Math.max(ex, ux)
+      refs.group.style.visibility = hitsForbidden(sx0, ey - 20, sx1, ey + 2) ? 'hidden' : 'visible'
     }
     // Rendu à la demande : on redemande des images tant que les titres glissent
     if (moving) invalidate()
+  })
+  return null
+}
+
+// Pendant la rotation, le nuage défile sous un curseur immobile ; r3f ne relance
+// le lancer de rayon qu'au mouvement de la souris. On le relance ici une dizaine
+// de fois par seconde tant qu'un avis est survolé : l'infobulle suit l'avis
+// réellement sous le curseur, puis disparaît quand il s'en éloigne.
+function HoverRefresh({ active }) {
+  const events = useThree(s => s.events)
+  const last = useRef(0)
+  useFrame(({ clock }) => {
+    if (!active || clock.elapsedTime - last.current < 0.1) return
+    last.current = clock.elapsedTime
+    events.update?.()
   })
   return null
 }
@@ -583,6 +666,57 @@ function WordCloudPanel({ cluster, name, words, avgPredict, nReviews, descriptio
   )
 }
 
+// ── Volet des étiquettes ─────────────────────────────────────────────────────
+// Liste des clusters (clic = sélection), interrupteurs des titres fléchés et de
+// l'avis affiché au survol d'une bulle.
+// Se replie en un simple bouton ; l'état est gardé d'une visite à l'autre.
+function usePersistentFlag(key, initial) {
+  const [v, setV] = useState(() => {
+    try { const s = localStorage.getItem(key); return s === null ? initial : s === '1' } catch { return initial }
+  })
+  useEffect(() => { try { localStorage.setItem(key, v ? '1' : '0') } catch { /* stockage indisponible */ } }, [key, v])
+  return [v, setV]
+}
+
+function SwitchRow({ label, on, onChange }) {
+  return (
+    <label className="switch-row">
+      <span>{label}</span>
+      <button type="button" role="switch" aria-checked={on} className={`switch ${on ? 'on' : ''}`} onClick={() => onChange(!on)} />
+    </label>
+  )
+}
+
+function ClusterDrawer({ items, selected, onPick, open, onToggle, showLabels, onShowLabels, showTooltips, onShowTooltips, top, drawerRef }) {
+  return (
+    <div ref={drawerRef} className={`cluster-drawer ${open ? 'open' : ''}`} style={{ top }}>
+      <button className="cluster-drawer-head" onClick={onToggle} aria-expanded={open}>
+        <span>Clusters <span className="cluster-drawer-count">{items.length}</span></span>
+        <span className="cluster-drawer-chevron" aria-hidden="true">›</span>
+      </button>
+      {open && (
+        <>
+          <SwitchRow label="Titres et flèches" on={showLabels} onChange={onShowLabels} />
+          <SwitchRow label="Avis au survol" on={showTooltips} onChange={onShowTooltips} />
+          <div className="cluster-drawer-list">
+            {items.map(it => (
+              <button
+                key={it.cluster}
+                className={`legend-item ${selected === it.cluster ? 'active' : ''}`}
+                onClick={() => onPick(it.cluster)}
+              >
+                <span className="legend-dot" style={{ background: colorOf(it.cluster) }} />
+                <span className="legend-name">{it.name}</span>
+                <span>{it.count.toLocaleString('fr-FR')} avis</span>
+              </button>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  )
+}
+
 function PointTooltip({ point, name, pos }) {
   const stars = n => '★'.repeat(Math.max(1, Math.min(5, Math.round(n))))
   return (
@@ -625,14 +759,29 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
     ro.observe(el)
     return () => ro.disconnect()
   }, [overlay !== null, points?.length > 0])
-  const [interacting, setInteracting] = useState(false)
+  const [holding, setHolding] = useState(false)   // bouton maintenu ou scène glissée
   const [panning, setPanning] = useState(false)
   const [recenter, setRecenter] = useState(0)
-  const pointerStart = useRef(null)   // position au clic, pour distinguer clic et glisser
+  const pointerStart = useRef(null)   // position et minuteur du clic, pour distinguer clic et maintien
   const [tooltipPos, setTooltipPos] = useState({ x: 0, y: 0, containerW: 0 })
   const containerRef = useRef(null)
   const labelRefs = useRef({})
-  const resumeTimer = useRef(null)
+  // Volet des étiquettes : ouvert ou replié, titres fléchés affichés ou non, et sa
+  // boîte à l'écran (zone interdite aux titres, décalage du nuage vers la droite)
+  const [drawerOpen, setDrawerOpen] = usePersistentFlag('clusterMap.drawerOpen', true)
+  const [showLabels, setShowLabels] = usePersistentFlag('clusterMap.showLabels', true)
+  const [showTooltips, setShowTooltips] = usePersistentFlag('clusterMap.showTooltips', true)
+  const drawerRef = useRef(null)
+  const [drawerBox, setDrawerBox] = useState(null)
+  useEffect(() => {
+    const el = drawerRef.current
+    if (!el) { setDrawerBox(null); return }
+    const measure = () => setDrawerBox([el.offsetLeft, el.offsetTop, el.offsetLeft + el.offsetWidth, el.offsetTop + el.offsetHeight])
+    measure()
+    const ro = new ResizeObserver(measure)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [points?.length > 0, overlayH])
 
   const layout = useMemo(() => (points?.length ? layout3D(points) : null), [points])
   // Note moyenne prédite et nombre d'avis par cluster (panneau du cluster sélectionné)
@@ -650,12 +799,20 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
     layout?.clusters.forEach(c => { out[c.cluster] = clusterName(keywords, c.cluster) })
     return out
   }, [layout, keywords])
+  // Étiquettes du volet : du plus gros cluster au plus petit
+  const drawerItems = useMemo(() => {
+    const count = {}
+    ;(points || []).forEach(p => { count[p.cluster] = (count[p.cluster] || 0) + 1 })
+    return Object.entries(count)
+      .map(([c, n]) => ({ cluster: Number(c), count: n, name: names[c] ?? clusterName(keywords, c) }))
+      .sort((a, b) => b.count - a.count)
+  }, [points, names, keywords])
 
   const reducedMotion = useMemo(
     () => typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches,
     [],
   )
-  useEffect(() => () => clearTimeout(resumeTimer.current), [])
+  useEffect(() => () => clearTimeout(pointerStart.current?.timer), [])
 
   const overlayBox = overlay && (
     <div ref={overlayRef} className="map-overlay">{overlay}</div>
@@ -673,33 +830,29 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
     )
   }
 
-  // Rotation lente tant que personne ne manipule ni ne survole la scène
-  const autoRotate = !reducedMotion && !interacting && hovered === null
-  // Seule une vraie manipulation (glisser de plus de 4 px, ou roulette) met la rotation
-  // en pause : un simple clic sur un cluster ne l'arrête pas.
-  const pause = () => { clearTimeout(resumeTimer.current); setInteracting(true) }
-  const scheduleResume = () => {
-    clearTimeout(resumeTimer.current)
-    resumeTimer.current = setTimeout(() => setInteracting(false), RESUME_AFTER_MS)
-  }
+  // Rotation lente en continu. Elle ne s'arrête que le temps d'une manipulation :
+  // clic gauche maintenu (au-delà de HOLD_MS) ou scène glissée (rotation à la main,
+  // déplacement au clic droit ou molette). Elle reprend dès que le bouton est relâché.
+  // Survol, roulette et clic de sélection d'un cluster ne l'arrêtent pas.
+  const autoRotate = !reducedMotion && !holding
   const onPointerDown = e => {
     if (e.target.tagName !== 'CANVAS') return
-    pointerStart.current = { x: e.clientX, y: e.clientY, dragging: false }
+    clearTimeout(pointerStart.current?.timer)
+    const s = { x: e.clientX, y: e.clientY, timer: setTimeout(() => setHolding(true), HOLD_MS) }
+    pointerStart.current = s
     window.addEventListener('pointerup', () => {
-      if (pointerStart.current?.dragging) scheduleResume()
-      pointerStart.current = null
+      clearTimeout(s.timer)
+      if (pointerStart.current === s) pointerStart.current = null
+      setHolding(false)
     }, { once: true })
   }
   const onPointerMove = e => {
     const s = pointerStart.current
-    if (!s || s.dragging) return
-    if (Math.hypot(e.clientX - s.x, e.clientY - s.y) > 4) { s.dragging = true; pause() }
+    if (s && Math.hypot(e.clientX - s.x, e.clientY - s.y) > 4) { clearTimeout(s.timer); setHolding(true) }
   }
-  const onWheel = e => { if (e.target.tagName === 'CANVAS') { pause(); scheduleResume() } }
 
-  // Après un clic, le nuage glisse sous un curseur immobile : r3f ne relance le
-  // lancer de rayon qu'au prochain mouvement de souris, le survol serait donc figé
-  // sur ce point et bloquerait la rotation. On l'efface au moment du clic.
+  // Après un clic, le nuage glisse sous un curseur immobile : le survol est effacé
+  // au moment du clic (HoverRefresh le recalcule ensuite pendant la rotation).
   const pick = c => { setHovered(null); onSelectCluster(selectedCluster === c ? null : c) }
   const selectedWords = selectedCluster !== null ? (keywords[String(selectedCluster)] ?? []) : null
 
@@ -715,7 +868,6 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
       onMouseMove={handleMouseMove}
       onPointerDown={onPointerDown}
       onPointerMove={onPointerMove}
-      onWheel={onWheel}
       // Clic molette : bloque le défilement automatique du navigateur et affiche la main fermée
       onMouseDown={e => {
         if (e.button !== 1) return
@@ -731,7 +883,7 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
         frameloop={autoRotate ? 'always' : 'demand'}
         dpr={[1, 1.5]}
         camera={{ position: [0, 0, 15], fov: FOV }}
-        raycaster={{ params: { Points: { threshold: POINT_SIZE * 0.6 } } }}
+        raycaster={{ params: { Points: { threshold: layout.pointSize * 0.6 } } }}
         style={{ cursor: panning ? 'grabbing' : hovered !== null ? 'crosshair' : 'grab' }}
       >
         <color attach="background" args={[C.scene]} />
@@ -739,22 +891,31 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
         <PointCloud
           points={points}
           pos={layout.pos}
+          pointSize={layout.pointSize}
           selected={selectedCluster}
           onHover={setHovered}
           onPick={pick}
         />
-        <ViewShift top={overlayH} right={selectedCluster !== null ? PANEL_SPACE : 0} />
-        <Recenter trigger={recenter} />
-        <LabelLayout
-          layout={layout} names={names} labelRefs={labelRefs}
-          panelOpen={selectedCluster !== null} panelTop={overlayH} reservedTop={overlayH}
+        <ViewShift
+          top={overlayH}
+          right={selectedCluster !== null ? PANEL_SPACE : 0}
+          left={drawerOpen && drawerBox ? drawerBox[2] : 0}
         />
+        <Recenter trigger={recenter} />
+        {showLabels && (
+          <LabelLayout
+            layout={layout} names={names} labelRefs={labelRefs}
+            panelOpen={selectedCluster !== null} panelTop={overlayH} reservedTop={overlayH}
+            avoid={drawerBox ? [[drawerBox[0] - 8, drawerBox[1] - 8, drawerBox[2] + 8, drawerBox[3] + 8]] : []}
+          />
+        )}
         <AutoRotateControls autoRotate={autoRotate} />
+        <HoverRefresh active={showTooltips && autoRotate && hovered !== null} />
       </Canvas>
 
       {/* Titres : ligne diagonale depuis le centre, puis titre souligné. Positions
           écrites à chaque image par LabelLayout, sans re-rendu React. */}
-      <svg width="100%" height={HEIGHT} style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2 }}>
+      {showLabels && <svg width="100%" height={HEIGHT} style={{ position: 'absolute', inset: 0, pointerEvents: 'none', zIndex: 2 }}>
         {layout.clusters.map(cl => {
           const isSel = cl.cluster === selectedCluster
           const faded = selectedCluster !== null && !isSel
@@ -786,11 +947,25 @@ export default function ClusterMap({ points, keywords = {}, descriptions = {}, s
             </g>
           )
         })}
-      </svg>
+      </svg>}
 
       {overlayBox}
 
-      {hovered !== null && points[hovered] && (
+      <ClusterDrawer
+        items={drawerItems}
+        selected={selectedCluster}
+        onPick={pick}
+        open={drawerOpen}
+        onToggle={() => setDrawerOpen(o => !o)}
+        showLabels={showLabels}
+        onShowLabels={setShowLabels}
+        showTooltips={showTooltips}
+        onShowTooltips={setShowTooltips}
+        top={overlayH || 20}
+        drawerRef={drawerRef}
+      />
+
+      {showTooltips && hovered !== null && points[hovered] && (
         <PointTooltip point={points[hovered]} name={names[points[hovered].cluster]} pos={tooltipPos} />
       )}
 

@@ -170,7 +170,7 @@ def pipeline_metrics(limit: int = Query(50, ge=1, le=200), client: Client = DB):
         rows = client.execute(
             """
             SELECT * FROM (
-                SELECT run_at, batch_size, t_fetch_ms, t_lang_ms, t_bert_ms, t_insert_ms, t_total_ms
+                SELECT run_at, batch_size, t_fetch_ms, t_lang_ms, t_bert_ms, t_insert_ms, t_total_ms, device
                 FROM pipeline_runs
                 ORDER BY run_at DESC
                 LIMIT %(limit)s
@@ -189,9 +189,28 @@ def pipeline_metrics(limit: int = Query(50, ge=1, le=200), client: Client = DB):
             "t_bert_ms":   r[4],
             "t_insert_ms": r[5],
             "t_total_ms":  r[6],
+            "device":      r[7] or None,
         }
         for r in rows
     ]
+
+
+@app.get("/analytics/pipeline-queue")
+def pipeline_queue(client: Client = DB):
+    """État de la file du DAG reviews_pipeline : avis chargés, avis traités,
+    dernier run enregistré (UTC). Sert à distinguer « file vide » de « DAG arrêté »."""
+    try:
+        total = client.execute("SELECT count() FROM reviews")[0][0]
+        processed = client.execute("SELECT uniqExact(reviewerID, asin) FROM reviews_cleaned")[0][0]
+        last = client.execute("SELECT max(run_at), count() FROM pipeline_runs")[0]
+    except Exception:
+        return None
+    return {
+        "total":       total,
+        "processed":   processed,
+        "pending":     max(total - processed, 0),
+        "last_run_at": str(last[0])[:16] if last[1] else None,
+    }
 
 
 @app.get("/analytics/kmeans-metrics")
